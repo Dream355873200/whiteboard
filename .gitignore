@@ -1,7 +1,11 @@
 # Dependencies & build artifacts
 node_modules/
 web/dist/
+web-dist/
 server/bin/
+syncboard-server
+syncboard-chaos
+*.tar.gz
 *.exe
 *.out
 *.tsbuildinfo

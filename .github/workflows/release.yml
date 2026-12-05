@@ -1,0 +1,99 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ---- Test & Build Backend (Go linux/amd64) ----
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: server/go.sum
+
+      - name: Run Go unit & integration tests
+        working-directory: server
+        run: go test -v ./...
+
+      - name: Build Go server binary (linux/amd64)
+        working-directory: server
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../syncboard-server ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../syncboard-chaos ./cmd/chaos
+
+      - name: Package backend binaries
+        run: |
+          tar czf backend-linux-amd64.tar.gz syncboard-server
+          tar czf chaos-linux-amd64.tar.gz syncboard-chaos
+
+      # ---- Test & Build Frontend (React + Vite) ----
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Run frontend Vitest tests
+        working-directory: web
+        run: npm test
+
+      - name: Build frontend production bundle
+        working-directory: web
+        run: npm run build
+
+      - name: Package frontend dist
+        run: tar czf frontend-dist.tar.gz -C web dist
+
+      # ---- Also package an all-in-one server bundle for direct manual upload ----
+      - name: Package all-in-one release bundle
+        run: |
+          mkdir -p release-bundle/web-dist release-bundle/server/migrations
+          cp syncboard-server release-bundle/
+          cp -r web/dist/* release-bundle/web-dist/
+          cp docker-compose.prod.yml Dockerfile.release .dockerignore deploy.sh .env.example release-bundle/
+          cp server/migrations/001_init.sql release-bundle/server/migrations/
+          chmod +x release-bundle/deploy.sh release-bundle/syncboard-server
+          tar czf whiteboard-release-linux-amd64.tar.gz -C release-bundle .
+
+      # ---- Publish GitHub Release ----
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: |
+            backend-linux-amd64.tar.gz
+            frontend-dist.tar.gz
+            chaos-linux-amd64.tar.gz
+            whiteboard-release-linux-amd64.tar.gz
+          generate_release_notes: true

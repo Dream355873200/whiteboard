@@ -19,6 +19,7 @@ import (
 func main() {
 	addr := flag.String("addr", envOr("ADDR", ":8080"), "HTTP/WebSocket listen address")
 	dsn := flag.String("mysql-dsn", os.Getenv("MYSQL_DSN"), "MySQL DSN, e.g. root:whiteboard123@tcp(127.0.0.1:3307)/collab_whiteboard")
+	staticDir := flag.String("static-dir", os.Getenv("STATIC_DIR"), "Optional directory containing built frontend assets (e.g. ./web)")
 	snapshotInterval := flag.Int64("snapshot-interval", envInt64Or("SNAPSHOT_INTERVAL", 100), "Operations per automatic snapshot")
 	fullSyncThreshold := flag.Int64("full-sync-threshold", envInt64Or("FULL_SYNC_THRESHOLD", 200), "Delta op threshold before switching to full snapshot sync")
 	flag.Parse()
@@ -55,7 +56,7 @@ func main() {
 	_, _ = manager.CreateRoom(ctx, "demo-room", "默认协同白板")
 	cancel()
 
-	srv := transport.NewServer(manager)
+	srv := transport.NewServer(manager, *staticDir)
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -64,7 +65,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("[server] listening on %s (snapshotInterval=%d, fullSyncThreshold=%d)", *addr, cfg.SnapshotInterval, cfg.FullSyncThreshold)
+		log.Printf("[server] listening on %s (staticDir=%q, snapshotInterval=%d, fullSyncThreshold=%d)", *addr, *staticDir, cfg.SnapshotInterval, cfg.FullSyncThreshold)
 		errCh <- httpServer.ListenAndServe()
 	}()
 

@@ -1,0 +1,64 @@
+# 生产部署 docker-compose（使用 GitHub Release 预编译产物，服务器无需编译）
+#
+# 与同机其他 Docker 项目（如 AnimeCreater）完全隔离，零冲突：
+#   - 独立项目名: whiteboard（容器/卷/网络自动加前缀，不撞名）
+#   - 独立网络: wb_internal
+#   - 独立端口: 宿主机仅暴露 EXPOSE_PORT（默认 8090），MySQL 默认仅内网访问不占宿主机端口
+#
+# 用法:
+#   1. cp .env.example .env  # 按需修改密码与端口
+#   2. ./deploy.sh           # 自动下载最新 Release 产物并启动
+#   或手动下载 whiteboard-release-linux-amd64.tar.gz 解压后执行:
+#      docker compose -f docker-compose.prod.yml up -d --build
+
+name: whiteboard
+
+services:
+  wb-mysql:
+    image: m.daocloud.io/docker.io/library/mysql:8.0
+    restart: unless-stopped
+    networks: [wb_internal]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-whiteboard123}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-collab_whiteboard}
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+      - --innodb-buffer-pool-size=128M
+    volumes:
+      - wb_mysql_data:/var/lib/mysql
+      - ./server/migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    mem_limit: ${MYSQL_MEM_LIMIT:-512m}
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  wb-app:
+    build:
+      context: .
+      dockerfile: Dockerfile.release
+    restart: unless-stopped
+    networks: [wb_internal]
+    depends_on:
+      wb-mysql:
+        condition: service_healthy
+    environment:
+      ADDR: ":8080"
+      STATIC_DIR: "/app/web-dist"
+      MYSQL_DSN: "root:${MYSQL_ROOT_PASSWORD:-whiteboard123}@tcp(wb-mysql:3306)/${MYSQL_DATABASE:-collab_whiteboard}?parseTime=true&loc=Local&charset=utf8mb4"
+      SNAPSHOT_INTERVAL: ${SNAPSHOT_INTERVAL:-100}
+      FULL_SYNC_THRESHOLD: ${FULL_SYNC_THRESHOLD:-200}
+      TZ: Asia/Shanghai
+    ports:
+      - "${EXPOSE_PORT:-8090}:8080"
+    mem_limit: ${APP_MEM_LIMIT:-256m}
+
+networks:
+  wb_internal:
+
+volumes:
+  wb_mysql_data:

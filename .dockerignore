@@ -1,0 +1,10 @@
+.git
+.github
+node_modules
+web/node_modules
+web/src
+server
+docs
+spec
+*.tar.gz
+.env

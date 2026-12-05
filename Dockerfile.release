@@ -1,0 +1,20 @@
+# Runtime-only Dockerfile for SyncBoard (zero compilation on server).
+# Expects pre-built Go binary at ./syncboard-server and built frontend assets at ./web-dist/
+FROM m.daocloud.io/docker.io/library/alpine:3.20
+
+RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories \
+ && apk add --no-cache ca-certificates tzdata wget
+
+ENV TZ=Asia/Shanghai
+
+WORKDIR /app
+COPY syncboard-server ./syncboard-server
+COPY web-dist ./web-dist
+RUN chmod +x ./syncboard-server
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --retries=5 \
+  CMD wget -qO- http://127.0.0.1:8080/api/health >/dev/null 2>&1 || exit 1
+
+CMD ["./syncboard-server", "-addr", ":8080", "-static-dir", "/app/web-dist"]

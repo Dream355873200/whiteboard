@@ -73,3 +73,37 @@ npm test
 cd ../server
 MYSQL_DSN="root:whiteboard123@tcp(127.0.0.1:3307)/collab_whiteboard" go run ./cmd/chaos -out ../docs/chaos-results.json
 ```
+
+## 生产服务器部署（GitHub Release 预编译 + 隔离 Docker）
+
+### 1. 触发 GitHub Actions 编译发布 Release
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+流水线 `.github/workflows/release.yml` 会自动跑完 Go + Vitest 测试，并生成 Linux/amd64 预编译资产发布到 GitHub Releases：
+- `whiteboard-release-linux-amd64.tar.gz`（一体化部署包：Go 二进制 + 前端静态资源 + Docker Compose + SQL + 部署脚本）
+- `backend-linux-amd64.tar.gz`、`frontend-dist.tar.gz`、`chaos-linux-amd64.tar.gz`
+
+### 2. 在服务器上部署（与同机其他 Docker 项目零冲突）
+
+- **方式 A（推荐：本地下载 `whiteboard-release-linux-amd64.tar.gz` 上传到服务器，如 `/opt/whiteboard`）**：
+
+```bash
+mkdir -p /opt/whiteboard && cd /opt/whiteboard
+tar xzf whiteboard-release-linux-amd64.tar.gz
+cp .env.example .env    # 按需修改 EXPOSE_PORT（默认 8090）和数据库密码
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+- **方式 B（服务器直接拉取最新 Release）**：
+
+```bash
+chmod +x deploy.sh
+./deploy.sh             # 或指定版本 ./deploy.sh v1.0.0
+```
+
+部署完成后访问 `http://<服务器IP>:8090`（若需域名 HTTPS，可在宿主机 Nginx 反向代理至 `127.0.0.1:8090` 并开启 WebSocket `Upgrade` 转发头）。
+

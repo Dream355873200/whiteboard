@@ -8,6 +8,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,16 +28,22 @@ const (
 	maxMessageSize = 2 * 1024 * 1024 // 2 MB
 )
 
-// Server wires HTTP REST APIs and WebSocket connections to the room Manager.
+// Server wires HTTP REST APIs, WebSocket connections, and optional static SPA hosting.
 type Server struct {
-	manager  *room.Manager
-	upgrader websocket.Upgrader
-	mux      *http.ServeMux
+	manager   *room.Manager
+	staticDir string
+	upgrader  websocket.Upgrader
+	mux       *http.ServeMux
 }
 
-func NewServer(manager *room.Manager) *Server {
+func NewServer(manager *room.Manager, staticDir ...string) *Server {
+	dir := ""
+	if len(staticDir) > 0 {
+		dir = strings.TrimSpace(staticDir[0])
+	}
 	s := &Server{
-		manager: manager,
+		manager:   manager,
+		staticDir: dir,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  16 * 1024,
 			WriteBufferSize: 16 * 1024,
@@ -59,6 +67,32 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/rooms/{roomId}/snapshot", s.handleForceSnapshot)
 	s.mux.HandleFunc("DELETE /api/rooms/{roomId}", s.handleDeleteRoom)
 	s.mux.HandleFunc("GET /ws", s.handleWS)
+	if s.staticDir != "" {
+		s.mux.Handle("/", s.spaHandler(s.staticDir))
+	}
+}
+
+func (s *Server) spaHandler(dir string) http.Handler {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		absDir = dir
+	}
+	fs := http.FileServer(http.Dir(absDir))
+	indexPath := filepath.Join(absDir, "index.html")
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/ws" {
+			http.NotFound(w, r)
+			return
+		}
+		cleanPath := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+		target := filepath.Join(absDir, cleanPath)
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		http.ServeFile(w, r, indexPath)
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
