@@ -1,0 +1,19 @@
+# Dependencies & build artifacts
+node_modules/
+web/dist/
+server/bin/
+*.exe
+*.out
+*.tsbuildinfo
+coverage.txt
+
+# Local runtime & data
+data/
+.env
+.env.local
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
