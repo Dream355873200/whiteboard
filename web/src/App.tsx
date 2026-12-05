@@ -31,6 +31,7 @@ import {
 } from './components/WhiteboardCanvas';
 import { DebugDrawer } from './components/DebugDrawer';
 import { RoomModal } from './components/RoomModal';
+import { ColorPickerPopover } from './components/ColorPickerPopover';
 import { exportBoardToPNG, type Viewport } from './engine/renderer';
 import type { BrushPreset, ObjectPatch } from './protocol/types';
 
@@ -625,12 +626,21 @@ export default function App() {
                     }}
                     style={{ backgroundColor: c }}
                     className={`h-4 w-4 rounded-full transition hover:scale-110 ${
-                      cur === c ? 'ring-2 ring-blue-500 ring-offset-2' : 'ring-1 ring-black/10'
+                      cur.toLowerCase() === c ? 'ring-2 ring-blue-500 ring-offset-2' : 'ring-1 ring-black/10'
                     }`}
                     title={`颜色 ${c}`}
                   />
                 );
               })}
+              <ColorPickerPopover
+                value={activeSelected?.strokeColor ?? strokeColor}
+                label="自由取色板（画笔 / 描边）"
+                shape="circle"
+                onChange={(hex) => {
+                  setStrokeColor(hex);
+                  if (activeSelected) applyStyleToSelected({ strokeColor: hex });
+                }}
+              />
             </div>
 
             {/* Fill Color for shapes */}
@@ -653,7 +663,7 @@ export default function App() {
                         }}
                         style={{ backgroundColor: c === 'transparent' ? '#ffffff' : c }}
                         className={`relative h-4 w-4 rounded-md border border-slate-300 transition hover:scale-110 ${
-                          cur === c ? 'ring-2 ring-blue-500 ring-offset-1' : ''
+                          cur.toLowerCase() === c ? 'ring-2 ring-blue-500 ring-offset-1' : ''
                         }`}
                         title={c === 'transparent' ? '无填充' : c}
                       >
@@ -665,6 +675,16 @@ export default function App() {
                       </button>
                     );
                   })}
+                  <ColorPickerPopover
+                    value={activeSelected?.fillColor ?? fillColor}
+                    allowTransparent
+                    label="自由取色板（图形填充）"
+                    shape="square"
+                    onChange={(hex) => {
+                      setFillColor(hex);
+                      if (activeSelected) applyStyleToSelected({ fillColor: hex });
+                    }}
+                  />
                 </div>
               </>
             )}
