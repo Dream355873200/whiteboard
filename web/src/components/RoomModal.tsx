@@ -11,7 +11,7 @@ interface RoomModalProps {
   onChangeUserName: (name: string) => void;
 }
 
-type PromptMode = 'join' | 'claim' | 'manage' | 'delete';
+type PromptMode = 'join' | 'claim' | 'manage' | 'delete' | 'deleteUnlocked';
 
 interface PromptState {
   mode: PromptMode;
@@ -25,6 +25,7 @@ const PROMPT_HINTS: Record<PromptMode, string> = {
   claim: '设置房间密码（先到先得：设置后你即成为房主，进入、删除、改密均需此密码）',
   manage: '输入当前密码以授权；新密码留空则解除锁定',
   delete: '删除房间不可恢复，输入房间密码确认',
+  deleteUnlocked: '该房间未设密码。删除后全部画板数据（操作日志与快照）将永久清除且不可恢复，确定继续吗？',
 };
 
 export const RoomModal: React.FC<RoomModalProps> = ({
@@ -105,12 +106,8 @@ export const RoomModal: React.FC<RoomModalProps> = ({
   const handleDelete = async (e: React.MouseEvent, room: RoomMeta) => {
     e.stopPropagation();
     if (room.roomId === currentRoomId) return;
-    if (room.hasPassword) {
-      openPrompt('delete', room);
-      return;
-    }
-    await fetch(`/api/rooms/${encodeURIComponent(room.roomId)}`, { method: 'DELETE' });
-    void fetchRooms();
+    // Both cases go through an inline confirm panel; locked rooms additionally require the password.
+    openPrompt(room.hasPassword ? 'delete' : 'deleteUnlocked', room);
   };
 
   const handleRoomClick = (room: RoomMeta) => {
@@ -172,6 +169,17 @@ export const RoomModal: React.FC<RoomModalProps> = ({
         if (!res.ok) {
           const data = (await res.json().catch(() => null)) as { error?: string } | null;
           setPromptError(data?.error || (res.status === 403 ? '当前密码错误' : '操作失败，请稍后重试'));
+          return;
+        }
+        closePrompt();
+        void fetchRooms();
+        return;
+      }
+
+      if (mode === 'deleteUnlocked') {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}`, { method: 'DELETE' });
+        if (!res.ok) {
+          setPromptError('删除失败，请稍后重试');
           return;
         }
         closePrompt();
@@ -377,7 +385,7 @@ export const RoomModal: React.FC<RoomModalProps> = ({
                             <span>{PROMPT_HINTS[prompt.mode]}</span>
                           </div>
 
-                          {(prompt.mode === 'manage' || prompt.mode === 'delete' || prompt.mode === 'join' || prompt.mode === 'claim') && (
+                          {(prompt.mode === 'join' || prompt.mode === 'claim' || prompt.mode === 'manage' || prompt.mode === 'delete') && (
                             <input
                               autoFocus
                               value={promptPwd}
@@ -422,7 +430,7 @@ export const RoomModal: React.FC<RoomModalProps> = ({
                               onClick={() => void submitPrompt()}
                               disabled={promptBusy}
                               className={`rounded-xl px-3 py-1.5 text-xs font-medium text-white transition disabled:opacity-60 ${
-                                prompt.mode === 'delete'
+                                prompt.mode === 'delete' || prompt.mode === 'deleteUnlocked'
                                   ? 'bg-rose-600 hover:bg-rose-700'
                                   : 'bg-blue-600 hover:bg-blue-700'
                               }`}
@@ -431,7 +439,7 @@ export const RoomModal: React.FC<RoomModalProps> = ({
                                 ? '处理中...'
                                 : prompt.mode === 'join'
                                   ? '进入房间'
-                                  : prompt.mode === 'delete'
+                                  : prompt.mode === 'delete' || prompt.mode === 'deleteUnlocked'
                                     ? '确认删除'
                                     : prompt.mode === 'claim'
                                       ? '设置密码'
