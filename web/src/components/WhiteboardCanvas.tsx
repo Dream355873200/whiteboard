@@ -122,13 +122,17 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   const baseCanvasRef = useRef<HTMLCanvasElement>(null);
   const draftCanvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
-  // Exact-DPR viewport-aligned base canvas cache:
-  // - Renders using the EXACT SAME pixel matrix as draftCanvas (zero downsampling, 100% pixel-identical WYSIWYG).
-  // - Supports O(1) incremental append on pen-up and O(1) dirty-rect repaint during partial erasing.
-  // - Panning & zooming apply pure GPU CSS transform on baseCanvasRef (zero Canvas redraws, zero React re-renders).
+  // Exact-DPR overscanned base canvas cache:
+  // - Uses an extra 45% overscan margin on all 4 sides at exact native DPR (zero downsampling, 100% pixel-identical WYSIWYG).
+  // - Panning & zooming move the overscanned canvas smoothly via GPU CSS transform so strokes just off-screen
+  //   slide in INSTANTLY without white voids; if dragged/zoomed past the overscan margin, it automatically re-renders in-flight.
   const baseCacheRef = useRef<{
     valid: boolean;
     viewport: Viewport;
+    padX: number;
+    padY: number;
+    canvasCssW: number;
+    canvasCssH: number;
     width: number;
     height: number;
     dpr: number;
@@ -141,6 +145,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   }>({
     valid: false,
     viewport: { offsetX: 0, offsetY: 0, scale: 1 },
+    padX: 0,
+    padY: 0,
+    canvasCssW: 0,
+    canvasCssH: 0,
     width: 0,
     height: 0,
     dpr: 1,
@@ -354,30 +362,38 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   }, []);
 
   /**
-   * Apply a GPU-only CSS transform to baseCanvasRef so panning and wheel-zooming run at a locked 60fps
-   * with ZERO Canvas redraws and ZERO React re-renders.
+   * Apply a GPU-only CSS transform to the overscanned baseCanvasRef.
+   * Returns `true` if the current live viewport has reached/exceeded the overscan margin (needs crisp refill).
    */
-  const applyBaseCssTransform = useCallback((liveVp: Viewport) => {
-    const canvas = baseCanvasRef.current;
-    if (!canvas) return;
-    const bc = baseCacheRef.current;
-    if (!bc.valid) {
-      canvas.style.transform = '';
-      return;
-    }
-    const relScale = liveVp.scale / bc.viewport.scale;
-    const tx = liveVp.offsetX - bc.viewport.offsetX * relScale;
-    const ty = liveVp.offsetY - bc.viewport.offsetY * relScale;
-    if (Math.abs(relScale - 1) < 1e-5 && Math.abs(tx) < 0.05 && Math.abs(ty) < 0.05) {
-      canvas.style.transform = '';
-    } else {
-      canvas.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${relScale})`;
-    }
-  }, []);
+  const applyBaseCssTransform = useCallback(
+    (liveVp: Viewport): boolean => {
+      const canvas = baseCanvasRef.current;
+      if (!canvas) return false;
+      const bc = baseCacheRef.current;
+      if (!bc.valid) {
+        canvas.style.transform = '';
+        return true;
+      }
+      const relScale = liveVp.scale / bc.viewport.scale;
+      // Base canvas top-left (0, 0) corresponds to screen (-padX, -padY) at bc.viewport.
+      // After scaling by relScale around origin (0, 0), place it so world(0,0) lands at liveVp.offset.
+      const left = liveVp.offsetX - (bc.viewport.offsetX + bc.padX) * relScale;
+      const top = liveVp.offsetY - (bc.viewport.offsetY + bc.padY) * relScale;
+      canvas.style.transform = `translate3d(${left}px, ${top}px, 0) scale(${relScale})`;
+
+      // Check whether any edge of the visible screen [0..size.width, 0..size.height] is approaching the overscan border
+      const right = left + bc.canvasCssW * relScale;
+      const bottom = top + bc.canvasCssH * relScale;
+      const edgeExposed = left > 12 || top > 12 || right < size.width - 12 || bottom < size.height - 12;
+      const scaleDrifted = relScale < 0.65 || relScale > 1.55;
+      return edgeExposed || scaleDrifted;
+    },
+    [size]
+  );
 
   /**
-   * Dirty-rectangle repaint on baseCanvasRef: repaints ONLY the screen bounding box of affected objects
-   * (used during partial erasing so erasing a single stroke takes < 1ms even with 1000+ strokes on canvas).
+   * Dirty-rectangle repaint on overscanned baseCanvasRef: repaints ONLY the local bounding box of affected objects
+   * (takes < 1ms even with 1000+ strokes on canvas).
    */
   const repaintBaseDirtyRect = useCallback(
     (affectedObjects: BoardObject[]) => {
@@ -406,10 +422,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
       const tl = worldToScreen(minX, minY, vp);
       const br = worldToScreen(maxX, maxY, vp);
-      const rx = Math.max(0, Math.floor(tl.x) - 2);
-      const ry = Math.max(0, Math.floor(tl.y) - 2);
-      const rw = Math.min(size.width, Math.ceil(br.x) + 2) - rx;
-      const rh = Math.min(size.height, Math.ceil(br.y) + 2) - ry;
+      const rx = Math.max(0, Math.floor(tl.x + bc.padX) - 2);
+      const ry = Math.max(0, Math.floor(tl.y + bc.padY) - 2);
+      const rw = Math.min(bc.canvasCssW, Math.ceil(br.x + bc.padX) + 2) - rx;
+      const rh = Math.min(bc.canvasCssH, Math.ceil(br.y + bc.padY) + 2) - ry;
       if (rw <= 0 || rh <= 0) return;
 
       const { hiddenIds } = computeCombinedErasePreview();
@@ -424,7 +440,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       ctx.clip();
       ctx.clearRect(rx, ry, rw, rh);
 
-      ctx.translate(vp.offsetX, vp.offsetY);
+      ctx.translate(vp.offsetX + bc.padX, vp.offsetY + bc.padY);
       ctx.scale(vp.scale, vp.scale);
 
       const active = getSortedActiveObjects(client.engine.renderState);
@@ -441,14 +457,14 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
       bc.hiddenKey = hiddenIds.size > 0 ? Array.from(hiddenIds).sort().join(',') : '';
     },
-    [client, size, snapshot.renderState, textEditor, computeCombinedErasePreview]
+    [client, snapshot.renderState, textEditor, computeCombinedErasePreview]
   );
 
   /**
-   * Layer 1: Exact-DPR viewport-culled base canvas.
-   * - Uses the EXACT SAME coordinate transform as draftCanvas -> 100% pixel-identical WYSIWYG on pen-up!
+   * Layer 1: Exact-DPR overscanned base canvas (45% extra margin on each side).
+   * - Uses exact native DPR pixel density -> 100% pixel-identical WYSIWYG on pen-up!
+   * - Pre-renders nearby off-screen strokes so dragging/zooming reveals them IMMEDIATELY with no white void!
    * - O(1) incremental append when a new stroke lands on top.
-   * - Viewport-culled full redraw skips off-screen strokes automatically.
    */
   const drawBaseLayer = useCallback(
     (vpOverride?: Viewport, forceFullRedraw = false) => {
@@ -458,8 +474,12 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       const canvas = baseCanvasRef.current;
       if (!canvas) return;
       const dpr = window.devicePixelRatio || 1;
-      const targetW = Math.floor(size.width * dpr);
-      const targetH = Math.floor(size.height * dpr);
+      const padX = Math.min(720, Math.max(240, Math.round(size.width * 0.45)));
+      const padY = Math.min(540, Math.max(200, Math.round(size.height * 0.45)));
+      const canvasCssW = size.width + padX * 2;
+      const canvasCssH = size.height + padY * 2;
+      const targetW = Math.floor(canvasCssW * dpr);
+      const targetH = Math.floor(canvasCssH * dpr);
       const bc = baseCacheRef.current;
 
       const state = client.engine.renderState;
@@ -486,7 +506,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         bc.dragTargetId === dragTargetId &&
         bc.textEditingId === textEditingId
       ) {
-        canvas.style.transform = '';
+        applyBaseCssTransform(vp);
         return;
       }
 
@@ -532,7 +552,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
             if (ctx) {
               ctx.save();
               ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-              ctx.translate(vp.offsetX, vp.offsetY);
+              ctx.translate(vp.offsetX + bc.padX, vp.offsetY + bc.padY);
               ctx.scale(vp.scale, vp.scale);
               for (const obj of additions) {
                 renderObject(ctx, obj);
@@ -543,31 +563,32 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
             }
           }
           bc.renderState = state;
-          canvas.style.transform = '';
+          applyBaseCssTransform(vp);
           return;
         }
       }
 
-      // Full viewport-culled exact-DPR redraw (skips objects outside visible screen bounds)
+      // Full overscanned exact-DPR redraw (culls objects outside the overscanned canvas area)
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
       }
-      canvas.style.transform = '';
+      canvas.style.width = `${canvasCssW}px`;
+      canvas.style.height = `${canvasCssH}px`;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, size.width, size.height);
-      ctx.translate(vp.offsetX, vp.offsetY);
+      ctx.clearRect(0, 0, canvasCssW, canvasCssH);
+      ctx.translate(vp.offsetX + padX, vp.offsetY + padY);
       ctx.scale(vp.scale, vp.scale);
 
-      // World-space viewport culling bounds
-      const vpMinX = -vp.offsetX / vp.scale;
-      const vpMinY = -vp.offsetY / vp.scale;
-      const vpMaxX = (size.width - vp.offsetX) / vp.scale;
-      const vpMaxY = (size.height - vp.offsetY) / vp.scale;
+      // World-space culling bounds covering the entire overscanned canvas
+      const vpMinX = (-vp.offsetX - padX) / vp.scale;
+      const vpMinY = (-vp.offsetY - padY) / vp.scale;
+      const vpMaxX = (size.width - vp.offsetX + padX) / vp.scale;
+      const vpMaxY = (size.height - vp.offsetY + padY) / vp.scale;
 
       const bakedVersions = new Map<string, number>();
       let maxZ = 0;
@@ -586,6 +607,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
       bc.valid = true;
       bc.viewport = { ...vp };
+      bc.padX = padX;
+      bc.padY = padY;
+      bc.canvasCssW = canvasCssW;
+      bc.canvasCssH = canvasCssH;
       bc.width = targetW;
       bc.height = targetH;
       bc.dpr = dpr;
@@ -595,8 +620,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       bc.textEditingId = textEditingId;
       bc.bakedVersions = bakedVersions;
       bc.maxZ = maxZ;
+
+      applyBaseCssTransform(vp);
     },
-    [client, size, syncDotGrid, snapshot.renderState, textEditor, computeCombinedErasePreview]
+    [client, size, syncDotGrid, applyBaseCssTransform, snapshot.renderState, textEditor, computeCombinedErasePreview]
   );
 
   // Layer 2: Active local draft + remote live stroke drafts + flicker-free partial erase previews
@@ -1115,8 +1142,11 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       if (!orig || orig.deleted) continue;
 
       if (fragments.length === 0) {
-        // Stroke completely erased -> single DELETE
-        const op = client.submitOperation({ opType: 'DELETE', objectId: orig.id, baseVersion: orig.version });
+        // Stroke completely erased -> single DELETE (deferEmit batches React updates into 1 frame!)
+        const op = client.submitOperation(
+          { opType: 'DELETE', objectId: orig.id, baseVersion: orig.version },
+          { deferEmit: true }
+        );
         if (op) {
           lastOpId = op.opId;
           steps.push({ kind: 'DELETE', objectId: orig.id });
@@ -1127,7 +1157,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         // 1) CREATE any additional split fragments FIRST so nothing ever vanishes momentarily
         for (let i = 1; i < fragments.length; i++) {
           const frag = fragments[i];
-          const op = client.submitOperation({ opType: 'CREATE', objectId: frag.id, object: frag });
+          const op = client.submitOperation(
+            { opType: 'CREATE', objectId: frag.id, object: frag },
+            { deferEmit: true }
+          );
           if (op) {
             lastOpId = op.opId;
             steps.push({ kind: 'CREATE', objectId: frag.id });
@@ -1153,18 +1186,24 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           points: head.points,
           cutouts: head.cutouts,
         };
-        const op = client.submitOperation({
-          opType: 'UPDATE',
-          objectId: orig.id,
-          baseVersion: orig.version,
-          patch: afterPatch,
-        });
+        const op = client.submitOperation(
+          {
+            opType: 'UPDATE',
+            objectId: orig.id,
+            baseVersion: orig.version,
+            patch: afterPatch,
+          },
+          { deferEmit: true }
+        );
         if (op) {
           lastOpId = op.opId;
           steps.push({ kind: 'UPDATE', objectId: orig.id, beforePatch, afterPatch });
         }
       }
     }
+
+    // Flush a single coalesced React notification for the entire erase batch
+    client.flushEmit();
 
     // Signal remote clients to keep erase preview pinned until lastOpId commits
     client.sendEraseDraft({
@@ -1393,7 +1432,11 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           panRafRef.current = null;
           const liveVp = viewportRef.current;
           syncDotGrid(liveVp);
-          applyBaseCssTransform(liveVp);
+          // Overscan auto-refill: if dragging reaches the 45% overscan edge, refill immediately so zero white void ever appears
+          const needsRefill = applyBaseCssTransform(liveVp);
+          if (needsRefill) {
+            drawBaseLayer(liveVp, true);
+          }
           drawDraftLayer(liveVp);
           drawOverlayLayer(liveVp);
         });
@@ -1822,7 +1865,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         panRafRef.current = null;
         const liveVp = viewportRef.current;
         syncDotGrid(liveVp);
-        applyBaseCssTransform(liveVp);
+        const needsRefill = applyBaseCssTransform(liveVp);
+        if (needsRefill) {
+          drawBaseLayer(liveVp, true);
+        }
         drawDraftLayer(liveVp);
         drawOverlayLayer(liveVp);
       });
@@ -1835,7 +1881,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       wheelCommitTimerRef.current = null;
       wheelZoomingRef.current = false;
       onViewportChange({ ...viewportRef.current });
-    }, 110);
+    }, 90);
   };
 
   const cursorClass =
@@ -1864,8 +1910,8 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       <div ref={dotGridRef} className="pointer-events-none absolute inset-0" />
       <canvas
         ref={baseCanvasRef}
-        style={{ transformOrigin: '0 0', willChange: 'transform' }}
-        className="pointer-events-none absolute inset-0 h-full w-full"
+        style={{ transformOrigin: '0 0', willChange: 'transform', left: 0, top: 0 }}
+        className="pointer-events-none absolute"
       />
       <canvas ref={draftCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
       <canvas ref={overlayCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />

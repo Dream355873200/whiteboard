@@ -324,16 +324,31 @@ export class ClientSyncEngine {
     return this.confirmedEngine.state;
   }
 
-  /** Apply a local operation optimistically and recompute renderState. */
+  /**
+   * Apply a local operation optimistically in O(1) (without deep-cloning the entire board state).
+   * Only copies the touched object and updates renderState with a new shallow container reference.
+   */
   enqueueLocal(op: Operation): { ok: boolean; reason?: string } {
-    const temp = new RoomEngine();
-    temp.restoreFromSnapshot(this.renderState, this.lastServerSeq);
-    const preview = temp.processOperation(op);
+    const existing = this.renderState.objects[op.objectId];
+    const mini = new RoomEngine();
+    mini.latestSeq = this.lastServerSeq;
+    if (existing) {
+      mini.state.objects[op.objectId] = cloneObject(existing);
+    }
+    const preview = mini.processOperation(op);
     if (preview.status === 'REJECTED') {
       return { ok: false, reason: preview.message || preview.rejectReason };
     }
     this.pendingQueue.push(cloneOperation(op));
-    this.recomputeRenderState();
+    const nextObj = mini.state.objects[op.objectId];
+    if (nextObj) {
+      this.renderState = {
+        objects: {
+          ...this.renderState.objects,
+          [op.objectId]: nextObj,
+        },
+      };
+    }
     return { ok: true };
   }
 
@@ -422,25 +437,40 @@ export class ClientSyncEngine {
     return false;
   }
 
-  /** Replay pendingQueue over confirmedState, pruning locally invalidated ops (e.g. deleted remotely). */
+  /**
+   * Replay pendingQueue over confirmedState without deep-cloning untouched objects (copy-on-write).
+   * Keeps both reconciliation and batch commits O(pendingQueue.length) instead of O(totalBoardObjects * pending).
+   */
   recomputeRenderState(): Array<{ op: Operation; reason: string }> {
-    const replayEngine = new RoomEngine();
-    replayEngine.restoreFromSnapshot(this.confirmedEngine.state, this.confirmedEngine.latestSeq);
+    if (this.pendingQueue.length === 0) {
+      this.renderState = { objects: { ...this.confirmedEngine.state.objects } };
+      return [];
+    }
 
+    const nextObjects: Record<string, BoardObject> = { ...this.confirmedEngine.state.objects };
     const surviving: Operation[] = [];
     const dropped: Array<{ op: Operation; reason: string }> = [];
 
     for (const op of this.pendingQueue) {
-      const res = replayEngine.processOperation(op);
+      const mini = new RoomEngine();
+      mini.latestSeq = this.confirmedEngine.latestSeq;
+      const cur = nextObjects[op.objectId];
+      if (cur) {
+        mini.state.objects[op.objectId] = cloneObject(cur);
+      }
+      const res = mini.processOperation(op);
       if (res.status === 'REJECTED') {
         dropped.push({ op, reason: res.message || res.rejectReason || '操作冲突已回滚' });
       } else {
         surviving.push(op);
+        if (mini.state.objects[op.objectId]) {
+          nextObjects[op.objectId] = mini.state.objects[op.objectId];
+        }
       }
     }
 
     this.pendingQueue = surviving;
-    this.renderState = replayEngine.state;
+    this.renderState = { objects: nextObjects };
     return dropped;
   }
 }

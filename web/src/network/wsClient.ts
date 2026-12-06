@@ -90,6 +90,8 @@ export class WhiteboardSyncClient {
   private reconnectAttempt = 0;
   private pingTimer: number | null = null;
   private syncGapTimer: number | null = null;
+  private hashTimer: number | null = null;
+  private emitRafId: number | null = null;
   private closedManually = false;
 
   fault: FaultConfig = {
@@ -309,7 +311,10 @@ export class WhiteboardSyncClient {
     }
   }
 
-  submitOperation(partial: Omit<Operation, 'opId' | 'clientId' | 'clientSeq' | 'serverSeq' | 'timestamp'>): Operation | null {
+  submitOperation(
+    partial: Omit<Operation, 'opId' | 'clientId' | 'clientSeq' | 'serverSeq' | 'timestamp'>,
+    options?: { deferEmit?: boolean }
+  ): Operation | null {
     this.clientSeq += 1;
     const op: Operation = {
       ...partial,
@@ -332,8 +337,15 @@ export class WhiteboardSyncClient {
       reqId: op.opId,
       payload: { op },
     });
-    this.emit();
+    if (!options?.deferEmit) {
+      this.emit();
+    }
     return op;
+  }
+
+  /** Flush a single React snapshot notification after a batch of deferred submitOperation calls. */
+  flushEmit(): void {
+    this.emit();
   }
 
   sendCursor(x: number, y: number, tool: string): void {
@@ -762,15 +774,33 @@ export class WhiteboardSyncClient {
       window.clearTimeout(this.syncGapTimer);
       this.syncGapTimer = null;
     }
+    if (this.hashTimer !== null) {
+      window.clearTimeout(this.hashTimer);
+      this.hashTimer = null;
+    }
+    if (this.emitRafId !== null) {
+      window.cancelAnimationFrame(this.emitRafId);
+      this.emitRafId = null;
+    }
   }
 
-  private async refreshHash(): Promise<void> {
-    try {
-      this.stateHash = await canonicalHash(this.engine.confirmedState);
-      this.emit();
-    } catch {
-      // ignore if crypto unavailable
+  /**
+   * Debounced Canonical SHA-256 refresh (250ms): avoids serializing & hashing the entire board
+   * 30 times in a row when a batch of erase ops commits back-to-back.
+   */
+  private refreshHash(): void {
+    if (this.hashTimer !== null) {
+      window.clearTimeout(this.hashTimer);
     }
+    this.hashTimer = window.setTimeout(async () => {
+      this.hashTimer = null;
+      try {
+        this.stateHash = await canonicalHash(this.engine.confirmedState);
+        this.emit();
+      } catch {
+        // ignore if crypto unavailable
+      }
+    }, 250);
   }
 
   private addLog(level: 'info' | 'warn' | 'error', text: string): void {
@@ -786,10 +816,20 @@ export class WhiteboardSyncClient {
     }
   }
 
+  /** Coalesces rapid bursts of WS commits/drafts into at most 1 React re-render per animation frame. */
   private emit(): void {
-    const snap = this.getSnapshot();
-    for (const fn of this.listeners) {
-      fn(snap);
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      const snap = this.getSnapshot();
+      for (const fn of this.listeners) fn(snap);
+      return;
     }
+    if (this.emitRafId !== null) return;
+    this.emitRafId = window.requestAnimationFrame(() => {
+      this.emitRafId = null;
+      const snap = this.getSnapshot();
+      for (const fn of this.listeners) {
+        fn(snap);
+      }
+    });
   }
 }
