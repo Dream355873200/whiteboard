@@ -53,7 +53,7 @@ func main() {
 
 	// Seed a default demo room so the UI has a ready room on first load.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_, _ = manager.CreateRoom(ctx, "demo-room", "默认协同白板")
+	_, _ = manager.CreateRoom(ctx, "demo-room", "默认协同白板", "")
 	cancel()
 
 	srv := transport.NewServer(manager, *staticDir)

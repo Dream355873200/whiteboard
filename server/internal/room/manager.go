@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"collab-whiteboard/server/internal/auth"
 	"collab-whiteboard/server/internal/storage"
 )
 
@@ -25,15 +26,15 @@ func NewManager(store storage.Store, cfg Config) *Manager {
 	}
 }
 
-// CreateRoom persists a new room and initializes its actor.
-func (m *Manager) CreateRoom(ctx context.Context, roomID, name string) (storage.RoomMeta, error) {
+// CreateRoom persists a new room (with optional password digest) and initializes its actor.
+func (m *Manager) CreateRoom(ctx context.Context, roomID, name, passwordHash string) (storage.RoomMeta, error) {
 	if roomID == "" {
 		return storage.RoomMeta{}, errors.New("roomId is required")
 	}
 	if name == "" {
 		name = roomID
 	}
-	meta, err := m.store.CreateRoom(ctx, roomID, name)
+	meta, err := m.store.CreateRoom(ctx, roomID, name, passwordHash)
 	if err != nil {
 		return storage.RoomMeta{}, err
 	}
@@ -64,7 +65,7 @@ func (m *Manager) GetOrLoad(ctx context.Context, roomID, autoCreateName string) 
 		if autoCreateName == "" {
 			return nil, storage.ErrRoomNotFound
 		}
-		meta, err = m.store.CreateRoom(ctx, roomID, autoCreateName)
+		meta, err = m.store.CreateRoom(ctx, roomID, autoCreateName, "")
 		if err != nil {
 			return nil, err
 		}
@@ -104,8 +105,61 @@ func (m *Manager) ListRooms(ctx context.Context) ([]storage.RoomMeta, error) {
 	return rooms, nil
 }
 
-// DeleteRoom stops the room actor and purges persistent data.
-func (m *Manager) DeleteRoom(ctx context.Context, roomID string) error {
+// VerifyRoomPassword reports whether password unlocks roomID (read-only, no actor boot).
+// Unlocked rooms always verify. Returns storage.ErrRoomNotFound if the room does not exist.
+func (m *Manager) VerifyRoomPassword(ctx context.Context, roomID, password string) (bool, error) {
+	meta, err := m.store.GetRoom(ctx, roomID)
+	if err != nil {
+		return false, err
+	}
+	if meta.PasswordHash == "" {
+		return true, nil
+	}
+	return auth.VerifyPassword(password, meta.PasswordHash), nil
+}
+
+// SetRoomPassword claims or changes a room's password.
+//   - Unlocked room: newPassword becomes the digest ("first setter owns the room"),
+//     oldPassword is ignored.
+//   - Locked room: oldPassword must verify before changing/removing.
+//   - Empty newPassword on a locked room removes the password.
+//     The change is applied through the live actor (if any) so hot joins honour it.
+func (m *Manager) SetRoomPassword(ctx context.Context, roomID, oldPassword, newPassword string) error {
+	meta, err := m.store.GetRoom(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	if meta.PasswordHash != "" && !auth.VerifyPassword(oldPassword, meta.PasswordHash) {
+		return auth.ErrWrongPassword
+	}
+	newHash := ""
+	if newPassword != "" {
+		newHash, err = auth.HashNewPassword(newPassword)
+		if err != nil {
+			return err
+		}
+	}
+
+	m.mu.RLock()
+	actor, active := m.rooms[roomID]
+	m.mu.RUnlock()
+	if active {
+		return actor.SetPasswordSync(ctx, newHash)
+	}
+	return m.store.UpdateRoomPassword(ctx, roomID, newHash)
+}
+
+// DeleteRoom stops the room actor and purges persistent data after verifying
+// the caller knows the room password (ownership credential).
+func (m *Manager) DeleteRoom(ctx context.Context, roomID, password string) error {
+	meta, err := m.store.GetRoom(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	if meta.PasswordHash != "" && !auth.VerifyPassword(password, meta.PasswordHash) {
+		return auth.ErrWrongPassword
+	}
+
 	m.mu.Lock()
 	if actor, ok := m.rooms[roomID]; ok {
 		actor.Stop()

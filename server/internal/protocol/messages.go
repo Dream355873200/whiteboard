@@ -45,6 +45,7 @@ type JoinRoomPayload struct {
 	ClientID      string `json:"clientId"`
 	UserName      string `json:"userName"`
 	Color         string `json:"color"`
+	Password      string `json:"password,omitempty"` // required when the room is locked
 	LastServerSeq int64  `json:"lastServerSeq"`
 }
 

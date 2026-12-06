@@ -68,6 +68,8 @@ export class WhiteboardSyncClient {
   color: string;
   roomId = '';
   roomName = '';
+  /** Room password for locked rooms; re-sent automatically on every (re)connect. */
+  roomPassword = '';
 
   private ws: WebSocket | null = null;
   private status: ConnectionStatus = 'disconnected';
@@ -103,6 +105,7 @@ export class WhiteboardSyncClient {
 
   private listeners = new Set<(snap: SyncClientSnapshot) => void>();
   private toastListeners = new Set<(msg: string, level: 'info' | 'warn' | 'error') => void>();
+  private wrongPasswordListeners = new Set<(roomId: string) => void>();
 
   constructor(clientId: string, userName: string, color: string) {
     this.clientId = clientId;
@@ -120,6 +123,16 @@ export class WhiteboardSyncClient {
   onToast(fn: (msg: string, level: 'info' | 'warn' | 'error') => void): () => void {
     this.toastListeners.add(fn);
     return () => this.toastListeners.delete(fn);
+  }
+
+  /** Fired when the server rejects a JOIN_ROOM because of a missing/wrong room password. */
+  onWrongPassword(fn: (roomId: string) => void): () => void {
+    this.wrongPasswordListeners.add(fn);
+    return () => this.wrongPasswordListeners.delete(fn);
+  }
+
+  private notifyWrongPassword(roomId: string): void {
+    for (const fn of this.wrongPasswordListeners) fn(roomId);
   }
 
   getSnapshot(): SyncClientSnapshot {
@@ -230,6 +243,7 @@ export class WhiteboardSyncClient {
           clientId: this.clientId,
           userName: this.userName,
           color: this.color,
+          password: this.roomPassword || undefined,
           lastServerSeq: this.engine.lastServerSeq,
         },
       });
@@ -716,7 +730,22 @@ export class WhiteboardSyncClient {
       case 'ERROR': {
         const p = env.payload as { code: string; message: string };
         this.addLog('error', `协议错误 [${p.code}]: ${p.message}`);
-        this.notifyToast(p.message, 'error');
+        if (p.code === 'WRONG_PASSWORD') {
+          // Stop auto-reconnect so a locked room does not loop; wait for the user to re-enter.
+          this.closedManually = true;
+          this.stopPingLoop();
+          try {
+            this.ws?.close();
+          } catch {
+            // ignore
+          }
+          this.ws = null;
+          this.status = 'disconnected';
+          this.notifyToast('房间密码错误，连接已暂停，请重新输入密码进入', 'error');
+          this.notifyWrongPassword(this.roomId);
+        } else {
+          this.notifyToast(p.message, 'error');
+        }
         this.emit();
         break;
       }

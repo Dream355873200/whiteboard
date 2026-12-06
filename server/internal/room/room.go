@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"collab-whiteboard/server/internal/auth"
 	"collab-whiteboard/server/internal/protocol"
 	"collab-whiteboard/server/internal/storage"
 )
@@ -42,15 +43,16 @@ type activeClient struct {
 }
 
 type actorEvent struct {
-	kind       string
-	sink       ClientSink
-	reqID      string
-	join       *protocol.JoinRoomPayload
-	opSubmit   *protocol.OpSubmitPayload
-	syncReq    *protocol.SyncReqPayload
-	rawPayload json.RawMessage
-	msgType    protocol.MessageType
-	replyCh    chan any
+	kind            string
+	sink            ClientSink
+	reqID           string
+	join            *protocol.JoinRoomPayload
+	opSubmit        *protocol.OpSubmitPayload
+	syncReq         *protocol.SyncReqPayload
+	rawPayload      json.RawMessage
+	msgType         protocol.MessageType
+	newPasswordHash string
+	replyCh         chan any
 }
 
 // RoomStateSummary is used by REST endpoints and chaos tests to inspect authoritative room state.
@@ -70,6 +72,7 @@ type RoomStateSummary struct {
 type RoomActor struct {
 	id              string
 	name            string
+	passwordHash    string // salted digest; empty means the room is unlocked
 	cfg             Config
 	store           storage.Store
 	engine          *protocol.RoomEngine
@@ -132,6 +135,7 @@ func newRoomActor(ctx context.Context, meta storage.RoomMeta, store storage.Stor
 	actor := &RoomActor{
 		id:              meta.RoomID,
 		name:            meta.Name,
+		passwordHash:    meta.PasswordHash,
 		cfg:             cfg,
 		store:           store,
 		engine:          eng,
@@ -215,6 +219,31 @@ func (r *RoomActor) ForceSnapshot(ctx context.Context) (int64, error) {
 	}
 }
 
+// SetPasswordSync updates the room password through the actor's serial loop,
+// so live joins immediately honour the new digest; the change is persisted here too.
+func (r *RoomActor) SetPasswordSync(ctx context.Context, passwordHash string) error {
+	reply := make(chan any, 1)
+	ev := actorEvent{kind: "set_password", newPasswordHash: passwordHash, replyCh: reply}
+	select {
+	case r.inbox <- ev:
+	case <-r.stopCh:
+		return errors.New("room closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case res := <-reply:
+		if err, ok := res.(error); ok {
+			return err
+		}
+		return nil
+	case <-r.stopCh:
+		return errors.New("room closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (r *RoomActor) enqueue(ev actorEvent) {
 	select {
 	case r.inbox <- ev:
@@ -244,6 +273,10 @@ func (r *RoomActor) run() {
 				r.handleEphemeral(ev.sink, ev.msgType, ev.rawPayload)
 			case "summary":
 				ev.replyCh <- r.buildSummary()
+			case "set_password":
+				r.passwordHash = ev.newPasswordHash
+				err := r.store.UpdateRoomPassword(context.Background(), r.id, r.passwordHash)
+				ev.replyCh <- err
 			case "force_snapshot":
 				seq, err := r.saveSnapshotSync()
 				if err != nil {
@@ -257,6 +290,15 @@ func (r *RoomActor) run() {
 }
 
 func (r *RoomActor) handleJoin(sink ClientSink, reqID string, req protocol.JoinRoomPayload) {
+	// Access control: locked rooms require the room password even to observe.
+	if r.passwordHash != "" && !auth.VerifyPassword(req.Password, r.passwordHash) {
+		sink.Send(protocol.MustMarshalEnvelope(protocol.MsgError, r.id, reqID, protocol.ErrorPayload{
+			Code:    "WRONG_PASSWORD",
+			Message: "房间密码错误，无法加入该房间",
+		}))
+		return
+	}
+
 	clientID := req.ClientID
 	if clientID == "" {
 		clientID = sink.ClientID()

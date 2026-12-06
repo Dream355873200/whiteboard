@@ -32,6 +32,7 @@ import {
 } from './components/WhiteboardCanvas';
 import { DebugDrawer } from './components/DebugDrawer';
 import { RoomModal } from './components/RoomModal';
+import { LockedRoomPrompt } from './components/LockedRoomPrompt';
 import { ColorPickerPopover } from './components/ColorPickerPopover';
 import { exportBoardToPNG, type Viewport } from './engine/renderer';
 import type { BrushPreset, ObjectPatch, PencilGrade, WillowStyle } from './protocol/types';
@@ -72,7 +73,8 @@ const PENCIL_GRADES: PencilGrade[] = ['2H', 'HB', '2B', '4B', '6B'];
 
 function getInitialRoomId(): string {
   const params = new URLSearchParams(window.location.search);
-  return params.get('room') || 'demo-room';
+  // No ?room= param → no room yet; the room picker (search / create) opens instead.
+  return params.get('room') || '';
 }
 
 function getOrCreateClientIdentity() {
@@ -90,6 +92,9 @@ interface ToastItem {
   msg: string;
   level: 'info' | 'warn' | 'error';
 }
+
+/** Per-room password cache for the current browser session (locked rooms re-send it on reconnect). */
+const roomPwdKey = (roomId: string) => `wb_room_pwd_${roomId}`;
 
 export default function App() {
   const identity = useMemo(() => getOrCreateClientIdentity(), []);
@@ -117,7 +122,9 @@ export default function App() {
   const [viewport, setViewport] = useState<Viewport>({ offsetX: 0, offsetY: 0, scale: 1 });
 
   const [debugOpen, setDebugOpen] = useState(false);
-  const [roomModalOpen, setRoomModalOpen] = useState(false);
+  // Fresh visits without ?room= start on the room picker (search / create) instead of a default room.
+  const [roomModalOpen, setRoomModalOpen] = useState(() => !getInitialRoomId());
+  const [lockedPrompt, setLockedPrompt] = useState<{ roomId: string } | null>(null);
   const [fault, setFault] = useState<FaultConfig>({ ...client.fault });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [telemetry, setTelemetry] = useState<StylusTelemetry>({
@@ -144,14 +151,26 @@ export default function App() {
   useEffect(() => {
     const unsubSnap = client.subscribe(setSnapshot);
     const unsubToast = client.onToast(pushToast);
-    client.connect(roomId, true);
+    const unsubWrongPwd = client.onWrongPassword((wrongRoomId) => {
+      if (wrongRoomId === roomId) setLockedPrompt({ roomId });
+    });
+    if (roomId) {
+      const storedPwd = sessionStorage.getItem(roomPwdKey(roomId));
+      if (storedPwd !== null) client.roomPassword = storedPwd;
+      client.connect(roomId, true);
+    }
     return () => {
       unsubSnap();
       unsubToast();
+      unsubWrongPwd();
     };
   }, [client, roomId, pushToast]);
 
-  const handleSwitchRoom = useCallback((nextRoomId: string) => {
+  const handleSwitchRoom = useCallback((nextRoomId: string, password?: string) => {
+    if (password !== undefined) {
+      sessionStorage.setItem(roomPwdKey(nextRoomId), password);
+    }
+    setLockedPrompt(null);
     setRoomId(nextRoomId);
     setSelectedId(null);
     setUndoStack([]);
@@ -160,6 +179,23 @@ export default function App() {
     url.searchParams.set('room', nextRoomId);
     window.history.replaceState({}, '', url.toString());
   }, []);
+
+  const handleLockedRoomSubmit = useCallback(
+    async (password: string) => {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      if (!res.ok) return false;
+      sessionStorage.setItem(roomPwdKey(roomId), password);
+      client.roomPassword = password;
+      client.connect(roomId, true);
+      setLockedPrompt(null);
+      return true;
+    },
+    [client, roomId]
+  );
 
   const handleChangeUserName = useCallback(
     (name: string) => {
@@ -427,7 +463,7 @@ export default function App() {
     connected: { dot: 'bg-emerald-500', label: '已同步' },
     syncing: { dot: 'bg-blue-500 animate-pulse', label: '同步中' },
     connecting: { dot: 'bg-amber-500 animate-pulse', label: '连接中' },
-    disconnected: { dot: 'bg-rose-500', label: '重连中' },
+    disconnected: { dot: 'bg-rose-500', label: '未连接' },
     simulated_offline: { dot: 'bg-rose-500', label: '模拟断网' },
   }[snapshot.status];
 
@@ -489,7 +525,7 @@ export default function App() {
           </div>
           <div className="text-left">
             <div className="max-w-[160px] truncate text-xs font-semibold text-slate-900">
-              {snapshot.roomName || roomId}
+              {snapshot.roomName || roomId || '未加入房间'}
             </div>
             <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
               <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dot}`} />
@@ -1002,10 +1038,22 @@ export default function App() {
         open={roomModalOpen}
         currentRoomId={roomId}
         userName={userName}
-        onClose={() => setRoomModalOpen(false)}
+        onClose={() => {
+          // Keep the picker open until a room is chosen on a fresh visit.
+          if (roomId) setRoomModalOpen(false);
+        }}
         onSelectRoom={handleSwitchRoom}
         onChangeUserName={handleChangeUserName}
       />
+
+      {/* Locked-room password dialog (direct link / reconnect without a cached password) */}
+      {lockedPrompt && lockedPrompt.roomId === roomId && (
+        <LockedRoomPrompt
+          roomId={roomId}
+          onSubmit={handleLockedRoomSubmit}
+          onDismiss={() => setLockedPrompt(null)}
+        />
+      )}
     </div>
   );
 }

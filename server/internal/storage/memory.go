@@ -30,7 +30,7 @@ func NewMemoryStore() *MemoryStore {
 func (m *MemoryStore) EnsureSchema(ctx context.Context) error { return nil }
 func (m *MemoryStore) Close() error                           { return nil }
 
-func (m *MemoryStore) CreateRoom(ctx context.Context, roomID, name string) (RoomMeta, error) {
+func (m *MemoryStore) CreateRoom(ctx context.Context, roomID, name, passwordHash string) (RoomMeta, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.rooms[roomID]; ok {
@@ -38,15 +38,31 @@ func (m *MemoryStore) CreateRoom(ctx context.Context, roomID, name string) (Room
 	}
 	now := time.Now()
 	meta := RoomMeta{
-		RoomID:    roomID,
-		Name:      name,
-		LatestSeq: 0,
-		CreatedAt: now,
-		UpdatedAt: now,
+		RoomID:       roomID,
+		Name:         name,
+		LatestSeq:    0,
+		HasPassword:  passwordHash != "",
+		PasswordHash: passwordHash,
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	m.rooms[roomID] = meta
 	m.opIndex[roomID] = make(map[string]protocol.Operation)
 	return meta, nil
+}
+
+func (m *MemoryStore) UpdateRoomPassword(ctx context.Context, roomID, passwordHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	meta, ok := m.rooms[roomID]
+	if !ok {
+		return ErrRoomNotFound
+	}
+	meta.PasswordHash = passwordHash
+	meta.HasPassword = passwordHash != ""
+	meta.UpdatedAt = time.Now()
+	m.rooms[roomID] = meta
+	return nil
 }
 
 func (m *MemoryStore) GetRoom(ctx context.Context, roomID string) (RoomMeta, error) {

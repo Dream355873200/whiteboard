@@ -16,6 +16,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"collab-whiteboard/server/internal/auth"
 	"collab-whiteboard/server/internal/protocol"
 	"collab-whiteboard/server/internal/room"
 	"collab-whiteboard/server/internal/storage"
@@ -66,6 +67,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
 	s.mux.HandleFunc("GET /api/rooms/{roomId}", s.handleGetRoomSummary)
 	s.mux.HandleFunc("POST /api/rooms/{roomId}/snapshot", s.handleForceSnapshot)
+	s.mux.HandleFunc("POST /api/rooms/{roomId}/verify", s.handleVerifyRoomPassword)
+	s.mux.HandleFunc("POST /api/rooms/{roomId}/password", s.handleSetRoomPassword)
 	s.mux.HandleFunc("DELETE /api/rooms/{roomId}", s.handleDeleteRoom)
 	s.mux.HandleFunc("GET /ws", s.handleWS)
 	if s.staticDir != "" {
@@ -114,8 +117,9 @@ func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		RoomID string `json:"roomId"`
-		Name   string `json:"name"`
+		RoomID   string `json:"roomId"`
+		Name     string `json:"name"`
+		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -129,7 +133,19 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "协同白板 " + roomID
 	}
-	meta, err := s.manager.CreateRoom(r.Context(), roomID, name)
+	if len(body.Password) > auth.MaxPasswordLength {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "密码过长（最多 64 字符）"})
+		return
+	}
+	passwordHash := ""
+	if body.Password != "" {
+		var err error
+		if passwordHash, err = auth.HashNewPassword(body.Password); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	meta, err := s.manager.CreateRoom(r.Context(), roomID, name, passwordHash)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -175,10 +191,75 @@ func (s *Server) handleForceSnapshot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"roomId": roomID, "snapshotSeq": seq})
 }
 
+// handleVerifyRoomPassword lets the UI check a room password before opening the WebSocket.
+func (s *Server) handleVerifyRoomPassword(w http.ResponseWriter, r *http.Request) {
+	roomID := r.PathValue("roomId")
+	var body struct {
+		Password string `json:"password"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	ok, err := s.manager.VerifyRoomPassword(r.Context(), roomID, body.Password)
+	if errors.Is(err, storage.ErrRoomNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "room not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "房间密码错误"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleSetRoomPassword claims (unlocked room) or changes/removes (locked room) the password.
+func (s *Server) handleSetRoomPassword(w http.ResponseWriter, r *http.Request) {
+	roomID := r.PathValue("roomId")
+	var body struct {
+		OldPassword string `json:"oldPassword"`
+		NewPassword string `json:"newPassword"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if len(body.NewPassword) > auth.MaxPasswordLength {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "密码过长（最多 64 字符）"})
+		return
+	}
+	if err := s.manager.SetRoomPassword(r.Context(), roomID, body.OldPassword, body.NewPassword); err != nil {
+		switch {
+		case errors.Is(err, storage.ErrRoomNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "room not found"})
+		case errors.Is(err, auth.ErrWrongPassword):
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前密码错误，无法修改"})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	removed := body.NewPassword == ""
+	writeJSON(w, http.StatusOK, map[string]any{"roomId": roomID, "passwordRemoved": removed})
+}
+
 func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("roomId")
-	if err := s.manager.DeleteRoom(r.Context(), roomID); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	var body struct {
+		Password string `json:"password"`
+	}
+	// Body is optional for backwards compatibility with unlocked rooms.
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := s.manager.DeleteRoom(r.Context(), roomID, body.Password); err != nil {
+		switch {
+		case errors.Is(err, storage.ErrRoomNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "room not found"})
+		case errors.Is(err, auth.ErrWrongPassword):
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "删除房间需要正确的房间密码"})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": roomID})

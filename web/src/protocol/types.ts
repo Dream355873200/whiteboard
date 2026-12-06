@@ -218,6 +218,7 @@ export interface RoomMeta {
   name: string;
   latestSeq: number;
   onlineCount: number;
+  hasPassword?: boolean;
   createdAt: string;
   updatedAt: string;
 }

@@ -34,7 +34,7 @@ func TestMySQLPersistenceAndRestartRecovery(t *testing.T) {
 	_ = store.DeleteRoom(ctx, roomID)
 	defer func() { _ = store.DeleteRoom(context.Background(), roomID) }()
 
-	if _, err := store.CreateRoom(ctx, roomID, "MySQL Recovery Room"); err != nil {
+	if _, err := store.CreateRoom(ctx, roomID, "MySQL Recovery Room", ""); err != nil {
 		t.Fatalf("create room: %v", err)
 	}
 

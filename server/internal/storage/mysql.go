@@ -55,6 +55,7 @@ func (s *MySQLStore) EnsureSchema(ctx context.Context) error {
 			room_id VARCHAR(64) NOT NULL,
 			name VARCHAR(128) NOT NULL,
 			latest_seq BIGINT NOT NULL DEFAULT 0,
+			password_hash VARCHAR(160) NOT NULL DEFAULT '',
 			created_at DATETIME(3) NOT NULL,
 			updated_at DATETIME(3) NOT NULL,
 			PRIMARY KEY (room_id)
@@ -89,16 +90,25 @@ func (s *MySQLStore) EnsureSchema(ctx context.Context) error {
 			return fmt.Errorf("ensure schema: %w", err)
 		}
 	}
+	// Lightweight in-place migration for databases created before room passwords
+	// existed (v1.0.2 and earlier): add the column, tolerating "duplicate column".
+	if _, err := s.db.ExecContext(ctx,
+		`ALTER TABLE rooms ADD COLUMN password_hash VARCHAR(160) NOT NULL DEFAULT ''`); err != nil {
+		var mysqlErr *mysql.MySQLError
+		if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1060 {
+			return fmt.Errorf("migrate rooms.password_hash: %w", err)
+		}
+	}
 	return nil
 }
 
-func (s *MySQLStore) CreateRoom(ctx context.Context, roomID, name string) (RoomMeta, error) {
+func (s *MySQLStore) CreateRoom(ctx context.Context, roomID, name, passwordHash string) (RoomMeta, error) {
 	now := time.Now().Truncate(time.Millisecond)
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO rooms (room_id, name, latest_seq, created_at, updated_at)
-		 VALUES (?, ?, 0, ?, ?)
+		`INSERT INTO rooms (room_id, name, latest_seq, password_hash, created_at, updated_at)
+		 VALUES (?, ?, 0, ?, ?, ?)
 		 ON DUPLICATE KEY UPDATE updated_at = updated_at`,
-		roomID, name, now, now,
+		roomID, name, passwordHash, now, now,
 	)
 	if err != nil {
 		return RoomMeta{}, fmt.Errorf("create room: %w", err)
@@ -106,18 +116,33 @@ func (s *MySQLStore) CreateRoom(ctx context.Context, roomID, name string) (RoomM
 	return s.GetRoom(ctx, roomID)
 }
 
+func (s *MySQLStore) UpdateRoomPassword(ctx context.Context, roomID, passwordHash string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE rooms SET password_hash = ?, updated_at = ? WHERE room_id = ?`,
+		passwordHash, time.Now().Truncate(time.Millisecond), roomID,
+	)
+	if err != nil {
+		return fmt.Errorf("update room password: %w", err)
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrRoomNotFound
+	}
+	return nil
+}
+
 func (s *MySQLStore) GetRoom(ctx context.Context, roomID string) (RoomMeta, error) {
 	var m RoomMeta
 	err := s.db.QueryRowContext(ctx,
-		`SELECT room_id, name, latest_seq, created_at, updated_at FROM rooms WHERE room_id = ?`,
+		`SELECT room_id, name, latest_seq, password_hash, created_at, updated_at FROM rooms WHERE room_id = ?`,
 		roomID,
-	).Scan(&m.RoomID, &m.Name, &m.LatestSeq, &m.CreatedAt, &m.UpdatedAt)
+	).Scan(&m.RoomID, &m.Name, &m.LatestSeq, &m.PasswordHash, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoomMeta{}, ErrRoomNotFound
 	}
 	if err != nil {
 		return RoomMeta{}, fmt.Errorf("get room: %w", err)
 	}
+	m.HasPassword = m.PasswordHash != ""
 	return m, nil
 }
 
@@ -125,7 +150,7 @@ func (s *MySQLStore) ListRooms(ctx context.Context) ([]RoomMeta, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT r.room_id, r.name,
 		        COALESCE((SELECT MAX(l.server_seq) FROM operation_logs l WHERE l.room_id = r.room_id), r.latest_seq) AS latest_seq,
-		        r.created_at, r.updated_at
+		        r.password_hash, r.created_at, r.updated_at
 		 FROM rooms r ORDER BY r.updated_at DESC`,
 	)
 	if err != nil {
@@ -136,9 +161,10 @@ func (s *MySQLStore) ListRooms(ctx context.Context) ([]RoomMeta, error) {
 	out := make([]RoomMeta, 0)
 	for rows.Next() {
 		var m RoomMeta
-		if err := rows.Scan(&m.RoomID, &m.Name, &m.LatestSeq, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.RoomID, &m.Name, &m.LatestSeq, &m.PasswordHash, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
+		m.HasPassword = m.PasswordHash != ""
 		out = append(out, m)
 	}
 	return out, rows.Err()

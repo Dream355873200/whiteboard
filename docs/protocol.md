@@ -116,7 +116,7 @@
 ### 4.1 客户端 → 服务端
 | `type` | 说明 | 核心载荷 |
 |---|---|---|
-| `JOIN_ROOM` | 加入房间或断线重连 | `clientId, userName, color, lastServerSeq` |
+| `JOIN_ROOM` | 加入房间或断线重连 | `clientId, userName, color, password?, lastServerSeq`（锁定房间必填 `password`，错误返回 `ERROR{code:"WRONG_PASSWORD"}` 并拒绝入会） |
 | `LEAVE_ROOM` | 主动退出房间 | `clientId` |
 | `OP_SUBMIT` | 提交有序操作 | `op` |
 | `SYNC_REQ` | 发现跳号/乱序超时后请求补发 | `lastServerSeq` |
@@ -205,6 +205,24 @@ $$\text{renderState} = \text{replay}(\text{confirmedState},\ \text{pendingQueue}
 1. 将 `objects` 按 `id` 字典序升序排列；
 2. 每个对象按固定字段顺序编码，浮点数统一四舍五入至 4 位小数（避免跨语言 `-0` / 浮点尾数差异）；
 3. 对编码后的 UTF-8 JSON 字节流计算 `SHA-256` 十六进制小写字符串。
+
+
+---
+
+## 8.x 房间密码与访问控制（无账号体系的单凭证模型）
+
+系统不引入用户账号（超出课题范围），以**房间密码**作为唯一所有权凭证：
+
+| 规则 | 说明 |
+|---|---|
+| 存储 | 仅存 `s1$<盐>$<SHA-256>` 摘要（每房间独立随机 16 字节盐），不存明文；`RoomMeta` 序列化时哈希字段以 `json:"-"` 隐藏，对外仅暴露 `hasPassword` 布尔值 |
+| 进入 | 锁定房间的 `JOIN_ROOM` 必须携带正确密码；校验在 `RoomActor` 入会路径完成，失败单播 `ERROR{code:"WRONG_PASSWORD"}`，不发送任何快照/增量数据 |
+| 修改/解除 | 已锁房间需提供当前密码（`POST /api/rooms/{id}/password`，`oldPassword + newPassword`，新密码留空即解锁）；变更经 actor 串行队列同步更新**内存哈希与数据库**，热房间立即生效 |
+| 认领 | 未锁房间"先到先得"：第一个设置密码者成为事实房主 |
+| 删除 | `DELETE /api/rooms/{id}` 对锁定房间要求 `{password}`，密码即所有权证明；未锁房间保持可删（向后兼容） |
+| 传输 | 密码仅在 WS 帧/HTTPS 请求体中出现，不进入 URL 与日志 |
+
+客户端策略：密码缓存于 `sessionStorage`（会话级，关闭标签页即清除）；无 `?room=` 参数的新访客首屏为房间选择页（搜索/创建），不直接落入密码框；通过分享链接直接打开锁定房间时才弹出密码对话框，密码错误即停止自动重连避免循环。
 
 ---
 
