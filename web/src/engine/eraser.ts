@@ -340,6 +340,88 @@ function doesPathHitNonStroke(obj: BoardObject, pathPoints: number[][], eraserRa
 }
 
 /**
+ * Incremental O(1)-segment partial erase update: processes ONLY the newest eraser segment (x1,y1)->(x2,y2)
+ * against objects whose bounding box intersects that segment, mutating `preview` in place and returning
+ * the list of newly/further modified objects (so the canvas can dirty-rect repaint ONLY that tiny area).
+ */
+export function applyEraseSegmentIncremental(
+  preview: BatchErasePreview,
+  allObjects: BoardObject[],
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  fullPathPoints: number[][],
+  eraserRadius: number
+): BoardObject[] {
+  const minX = Math.min(x1, x2) - eraserRadius - 12;
+  const maxX = Math.max(x1, x2) + eraserRadius + 12;
+  const minY = Math.min(y1, y2) - eraserRadius - 12;
+  const maxY = Math.max(y1, y2) + eraserRadius + 12;
+
+  const affected: BoardObject[] = [];
+
+  for (const obj of allObjects) {
+    if (obj.deleted) continue;
+    const b = getObjectBounds(obj);
+    if (b.x + b.width < minX || b.x > maxX || b.y + b.height < minY || b.y > maxY) {
+      continue;
+    }
+
+    // 1. Non-stroke shapes & text
+    if (obj.type !== 'stroke') {
+      if (preview.hiddenIds.has(obj.id)) continue;
+      if (hitTestObject(obj, x2, y2, eraserRadius) || hitTestObject(obj, x1, y1, eraserRadius)) {
+        preview.hiddenIds.add(obj.id);
+        preview.byOriginalId.set(obj.id, []);
+        affected.push(obj);
+      }
+      continue;
+    }
+
+    // 2. Willow strokes: update its live single cutout with fullPathPoints whenever hit
+    if (obj.brush?.preset === 'willow') {
+      const alreadyTouched = preview.hiddenIds.has(obj.id);
+      if (alreadyTouched || hitTestObject(obj, x2, y2, eraserRadius) || hitTestObject(obj, x1, y1, eraserRadius)) {
+        const cutout = buildRelativeCutout(obj, 'path', fullPathPoints, eraserRadius);
+        const carved: BoardObject = {
+          ...obj,
+          cutouts: [...(obj.cutouts ?? []), cutout],
+        };
+        preview.hiddenIds.add(obj.id);
+        preview.byOriginalId.set(obj.id, [carved]);
+        affected.push(obj);
+      }
+      continue;
+    }
+
+    // 3. Regular strokes: slice ONLY current surviving pieces against this 1 new segment!
+    const currentPieces = preview.byOriginalId.get(obj.id) ?? [obj];
+    if (currentPieces.length === 0) continue;
+
+    let touched = false;
+    const nextPieces: BoardObject[] = [];
+    for (const piece of currentPieces) {
+      const res = eraseStrokePartially(piece, x1, y1, x2, y2, eraserRadius);
+      if (res.hit) {
+        touched = true;
+        nextPieces.push(...res.fragments);
+      } else {
+        nextPieces.push(piece);
+      }
+    }
+
+    if (touched) {
+      preview.hiddenIds.add(obj.id);
+      preview.byOriginalId.set(obj.id, nextPieces);
+      affected.push(obj);
+    }
+  }
+
+  return affected;
+}
+
+/**
  * Applies an entire multi-point erase path across ALL active objects in memory:
  * - Regular strokes: sliced into clean surviving vector segments
  * - Willow strokes: partially carved via non-destructive subtractive StrokeCutout (never wipes whole shape)
