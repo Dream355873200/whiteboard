@@ -374,10 +374,21 @@ func (r *RoomActor) handleOpSubmit(sink ClientSink, reqID string, req protocol.O
 		return
 
 	case protocol.StatusCommitted:
-		// Write-ahead persistence: persist ordered log BEFORE mutating memory & broadcasting.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := r.store.AppendOperation(ctx, r.id, *res.CommittedOp)
-		cancel()
+		// Write-ahead persistence with bounded retry: transient MySQL pressure (fsync spikes,
+		// pool exhaustion) is absorbed gracefully instead of surfacing STORAGE_ERROR to users.
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				time.Sleep(time.Duration(200*attempt) * time.Millisecond)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			err = r.store.AppendOperation(ctx, r.id, *res.CommittedOp)
+			cancel()
+			if err == nil || errors.Is(err, storage.ErrDuplicateOpID) {
+				break
+			}
+			log.Printf("[room %s] persist attempt %d failed seq=%d: %v", r.id, attempt+1, res.CommittedOp.ServerSeq, err)
+		}
 		if err != nil {
 			if errors.Is(err, storage.ErrDuplicateOpID) {
 				// Fallback idempotency race safety
@@ -393,7 +404,7 @@ func (r *RoomActor) handleOpSubmit(sink ClientSink, reqID string, req protocol.O
 					return
 				}
 			}
-			log.Printf("[room %s] persist op seq=%d failed: %v", r.id, res.CommittedOp.ServerSeq, err)
+			log.Printf("[room %s] persist op seq=%d FAILED after retries: %v", r.id, res.CommittedOp.ServerSeq, err)
 			sink.Send(protocol.MustMarshalEnvelope(protocol.MsgError, r.id, reqID, protocol.ErrorPayload{
 				Code:    "STORAGE_ERROR",
 				Message: "服务端持久化失败，请重试",

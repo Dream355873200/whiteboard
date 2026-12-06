@@ -628,7 +628,7 @@ export class WhiteboardSyncClient {
                   this.remoteDrafts = next;
                   this.emit();
                 }
-              }, 350);
+              }, 2500);
             } else if (cur) {
               const next = { ...this.remoteDrafts };
               delete next[p.clientId];
@@ -666,7 +666,7 @@ export class WhiteboardSyncClient {
                   this.remoteEraseDrafts = next;
                   this.emit();
                 }
-              }, 600);
+              }, 3000);
             }
           }
           this.emit();
