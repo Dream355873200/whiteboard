@@ -72,9 +72,10 @@ export function renderBrushStroke(ctx: CanvasRenderingContext2D, input: StrokeRe
 }
 
 /**
- * 柳叶笔 (willow-leaf brush): builds a closed ribbon outline around the path whose width
- * follows stylus pressure, tapers gently at entry and sweeps to a sharp leaf tip at exit.
- * Pure geometric outline fill — fully deterministic across clients, zero randomness.
+ * 柳叶笔 (Willow / Lasso-Fill Brush, as in 画世界Pro / Clip Studio Paint / Photoshop Lasso Fill):
+ * Automatically connects the current stroke tip back to the starting point and fills the enclosed
+ * silhouette smoothly in real time. Ideal for blocking shapes, hair, leaves, shadows, and quick sketching.
+ * Pure closed-polygon fill — 100% deterministic across clients and compatible with the stroke vector model.
  */
 function drawWillow(
   ctx: CanvasRenderingContext2D,
@@ -85,56 +86,45 @@ function drawWillow(
 ): void {
   ctx.globalAlpha = opacity;
   ctx.fillStyle = color;
+  ctx.strokeStyle = color;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
 
   const n = pts.length;
   if (n === 1) {
-    const r = Math.max(0.5, baseWidth * 0.35);
+    const r = Math.max(1, baseWidth * 0.45);
     ctx.beginPath();
     ctx.arc(pts[0][0], pts[0][1], r, 0, Math.PI * 2);
     ctx.fill();
     return;
   }
 
-  const widthAt = (i: number): number => {
-    const p = pts[i][2];
-    let w = baseWidth * (0.32 + p * 1.35);
-    // Gentle entry taper (leaf stem grows out of the pen-down point)
-    const taperIn = Math.min(3, n - 1);
-    if (i < taperIn) w *= (i + 1) / (taperIn + 1);
-    // Long graceful exit sweep to a sharp willow tip
-    const taperOut = Math.max(4, Math.min(n - 1, Math.round(baseWidth * 2.4) + 6));
-    const fromEnd = n - 1 - i;
-    if (fromEnd < taperOut) w *= Math.max(0.05, fromEnd / taperOut);
-    return Math.max(0.12, w);
-  };
-
-  // Build left/right offset outlines along the path normals
-  const left: number[][] = new Array(n);
-  const right: number[][] = new Array(n);
-  for (let i = 0; i < n; i++) {
-    const prev = pts[Math.max(0, i - 1)];
-    const next = pts[Math.min(n - 1, i + 1)];
-    let dx = next[0] - prev[0];
-    let dy = next[1] - prev[1];
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-6) {
-      dx = 1;
-      dy = 0;
-    } else {
-      dx /= len;
-      dy /= len;
-    }
-    const halfW = widthAt(i) * 0.5;
-    left[i] = [pts[i][0] - dy * halfW, pts[i][1] + dx * halfW];
-    right[i] = [pts[i][0] + dy * halfW, pts[i][1] - dx * halfW];
+  if (n === 2) {
+    ctx.lineWidth = Math.max(1.2, baseWidth * 0.6);
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    ctx.lineTo(pts[1][0], pts[1][1]);
+    ctx.stroke();
+    return;
   }
 
+  // Smooth closed silhouette from start point along the drawn curve, auto-closing back to start.
   ctx.beginPath();
-  ctx.moveTo(left[0][0], left[0][1]);
-  for (let i = 1; i < n; i++) ctx.lineTo(left[i][0], left[i][1]);
-  for (let i = n - 1; i >= 0; i--) ctx.lineTo(right[i][0], right[i][1]);
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < n - 1; i++) {
+    const midX = (pts[i][0] + pts[i + 1][0]) * 0.5;
+    const midY = (pts[i][1] + pts[i + 1][1]) * 0.5;
+    ctx.quadraticCurveTo(pts[i][0], pts[i][1], midX, midY);
+  }
+  ctx.lineTo(pts[n - 1][0], pts[n - 1][1]);
   ctx.closePath();
   ctx.fill();
+
+  // Thin crisp anti-aliased edge along the drawn contour so razor-thin crescents remain visible.
+  if (baseWidth > 0) {
+    ctx.lineWidth = Math.min(1.5, Math.max(0.6, baseWidth * 0.15));
+    ctx.stroke();
+  }
 }
 
 function drawVariableWidthPen(

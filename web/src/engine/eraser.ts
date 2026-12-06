@@ -123,6 +123,24 @@ export function eraseStrokePartially(
     return { hit: false, fragments: [] };
   }
 
+  // Willow lasso-fill strokes are closed silhouettes; erase them cleanly as a whole when hit.
+  if (obj.brush?.preset === 'willow') {
+    const absPts = strokeToAbsPoints(obj);
+    let hit = false;
+    for (let i = 0; i < absPts.length; i++) {
+      const a = absPts[i];
+      const b = absPts[(i + 1) % absPts.length];
+      if (
+        isPointInCapsule(a[0], a[1], eaX, eaY, ebX, ebY, effectiveR) ||
+        distToSegment(ebX, ebY, a[0], a[1], b[0], b[1]) <= effectiveR
+      ) {
+        hit = true;
+        break;
+      }
+    }
+    return { hit, fragments: [] };
+  }
+
   const absPts = strokeToAbsPoints(obj);
 
   // Single-point dot stroke

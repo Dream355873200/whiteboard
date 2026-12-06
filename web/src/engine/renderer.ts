@@ -163,6 +163,19 @@ function pointToSegmentDist(px: number, py: number, x1: number, y1: number, x2: 
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
+function pointInPolygon(px: number, py: number, poly: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0];
+    const yi = poly[i][1];
+    const xj = poly[j][0];
+    const yj = poly[j][1];
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
 export function hitTestObject(obj: BoardObject, wx: number, wy: number, tolerance = 8): boolean {
   if (obj.deleted) return false;
   const b = getObjectBounds(obj);
@@ -184,14 +197,21 @@ export function hitTestObject(obj: BoardObject, wx: number, wy: number, toleranc
   }
 
   if (obj.type === 'stroke' && obj.points && obj.points.length > 0) {
-    let maxDx = 1;
-    let maxDy = 1;
+    let maxDx = 0;
+    let maxDy = 0;
     for (const p of obj.points) {
       if (p[0] > maxDx) maxDx = p[0];
       if (p[1] > maxDy) maxDy = p[1];
     }
-    const sx = obj.width > 0 && maxDx > 1 ? obj.width / maxDx : 1;
-    const sy = obj.height > 0 && maxDy > 1 ? obj.height / maxDy : 1;
+    const sx = maxDx > 1 && Math.abs(obj.width - maxDx) > 0.5 ? obj.width / maxDx : 1;
+    const sy = maxDy > 1 && Math.abs(obj.height - maxDy) > 0.5 ? obj.height / maxDy : 1;
+
+    // For willow lasso-fill strokes, clicking anywhere inside the filled silhouette hits the object.
+    if (obj.brush?.preset === 'willow' && obj.points.length >= 3) {
+      const poly: Array<[number, number]> = obj.points.map((p) => [obj.x + p[0] * sx, obj.y + p[1] * sy]);
+      if (pointInPolygon(wx, wy, poly)) return true;
+    }
+
     const hitR = Math.max(tolerance, obj.strokeWidth * 0.8 + 5);
     if (obj.points.length === 1) {
       const p0 = obj.points[0];

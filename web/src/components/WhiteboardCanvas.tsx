@@ -97,8 +97,8 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   const baseCanvasRef = useRef<HTMLCanvasElement>(null);
   const draftCanvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
-  // Offscreen bitmap holding ALL baked committed content (world-space raster).
-  // Pan/zoom just blit this bitmap via drawImage -> O(1) frame cost regardless of stroke count.
+  // Offscreen bitmap holding ALL baked committed content (content-only bounds, NEVER re-bakes on pan).
+  // Supports O(1) incremental append when new strokes land inside existing bounds.
   const contentCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bakeStateRef = useRef<{
     valid: boolean;
@@ -110,6 +110,8 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     scaleDirty: boolean;
     bounds: { x: number; y: number; width: number; height: number };
     density: number;
+    bakedVersions: Map<string, number>;
+    maxZ: number;
   }>({
     valid: false,
     renderState: null,
@@ -120,7 +122,14 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     scaleDirty: false,
     bounds: { x: 0, y: 0, width: 1, height: 1 },
     density: 1,
+    bakedVersions: new Map(),
+    maxZ: 0,
   });
+
+  // Live viewport ref for zero-React-rerender 60fps panning
+  const viewportRef = useRef<Viewport>(viewport);
+  const panRafRef = useRef<number | null>(null);
+  const dotGridRef = useRef<HTMLDivElement>(null);
 
   const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [spacePressed, setSpacePressed] = useState(false);
@@ -188,6 +197,9 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   });
 
   const lastCursorSentAt = useRef(0);
+  if (gestureRef.current.kind !== 'pan') {
+    viewportRef.current = viewport;
+  }
 
   // Track container resize
   useEffect(() => {
@@ -289,223 +301,304 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   }, [snapshot.renderState, snapshot.remoteEraseDrafts]);
 
   /**
-   * Bakes every visible committed object into the offscreen content bitmap.
-   * Runs only when actual content/selection/erase-preview/zoom changes — NOT on pan,
-   * so dragging the canvas costs a single drawImage blit per frame at any stroke count.
+   * Syncs the GPU-composited CSS dot grid background directly (avoids thousands of canvas arc() calls per frame).
    */
-  const ensureContentBake = () => {
-    const state = snapshot.renderState;
-    const g = gestureRef.current;
-    const bs = bakeStateRef.current;
-
-    const { hiddenIds } = computeCombinedErasePreview();
-    const hiddenKey = hiddenIds.size > 0 ? Array.from(hiddenIds).sort().join(',') : '';
-    const dragTargetId = (g.kind === 'drag' || g.kind === 'resize') && g.previewObject ? g.targetId : '';
-    const textEditingId = textEditor?.mode === 'edit' ? textEditor.objectId ?? '' : '';
-
-    // Visible viewport rect in world coordinates
-    const vpX1 = -viewport.offsetX / viewport.scale;
-    const vpY1 = -viewport.offsetY / viewport.scale;
-    const vpX2 = (size.width - viewport.offsetX) / viewport.scale;
-    const vpY2 = (size.height - viewport.offsetY) / viewport.scale;
-
-    const contentChanged =
-      !bs.valid ||
-      bs.renderState !== state ||
-      bs.hiddenKey !== hiddenKey ||
-      bs.dragTargetId !== dragTargetId ||
-      bs.textEditingId !== textEditingId;
-    const viewportOutside =
-      bs.valid &&
-      (vpX1 < bs.bounds.x ||
-        vpY1 < bs.bounds.y ||
-        vpX2 > bs.bounds.x + bs.bounds.width ||
-        vpY2 > bs.bounds.y + bs.bounds.height);
-    const scaleChanged = Math.abs(bs.scale - viewport.scale) > 0.0001;
-
-    // Zoom only re-bakes after the debounced effect flips scaleDirty (smooth blurred zoom while wheeling)
-    if (!contentChanged && !viewportOutside && !bs.scaleDirty) return;
-    if (scaleChanged && !contentChanged && !viewportOutside && !bs.scaleDirty) return;
-
-    // 1. Union bounds: all baked content + generous padding + current viewport (so panning never exposes holes)
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const obj of getSortedActiveObjects(state)) {
-      if (hiddenIds.has(obj.id) || obj.id === dragTargetId || obj.id === textEditingId) continue;
-      const b = getObjectBounds(obj);
-      if (b.x < minX) minX = b.x;
-      if (b.y < minY) minY = b.y;
-      if (b.x + b.width > maxX) maxX = b.x + b.width;
-      if (b.y + b.height > maxY) maxY = b.y + b.height;
+  const syncDotGrid = useCallback((vp: Viewport) => {
+    const el = dotGridRef.current;
+    if (!el) return;
+    const gridSpacing = 28 * vp.scale;
+    if (gridSpacing < 10) {
+      el.style.backgroundImage = 'none';
+      return;
     }
-    if (minX === Infinity) {
-      minX = 0;
-      minY = 0;
-      maxX = 1600;
-      maxY = 900;
-    }
-    const pad = 512;
-    minX = Math.min(minX - pad, vpX1 - 96);
-    minY = Math.min(minY - pad, vpY1 - 96);
-    maxX = Math.max(maxX + pad, vpX2 + 96);
-    maxY = Math.max(maxY + pad, vpY2 + 96);
-    const bw_world = Math.max(1, maxX - minX);
-    const bh_world = Math.max(1, maxY - minY);
+    const dotR = vp.scale > 0.7 ? 1.15 : 0.85;
+    el.style.backgroundImage = `radial-gradient(circle, rgba(148, 163, 184, 0.36) ${dotR}px, transparent ${dotR + 0.35}px)`;
+    el.style.backgroundSize = `${gridSpacing}px ${gridSpacing}px`;
+    el.style.backgroundPosition = `${vp.offsetX}px ${vp.offsetY}px`;
+  }, []);
 
-    // 2. Raster density: world-unit -> bitmap-pixel scale, clamped by GPU pixel budget (~48MB RGBA)
-    const dpr = window.devicePixelRatio || 1;
-    const MAX_PIXELS = 12_000_000;
-    let density = viewport.scale * dpr;
-    if (bw_world * bh_world * density * density > MAX_PIXELS) {
-      density = Math.sqrt(MAX_PIXELS / (bw_world * bh_world));
-    }
-    const bw = Math.max(1, Math.ceil(bw_world * density));
-    const bh = Math.max(1, Math.ceil(bh_world * density));
+  /**
+   * Bakes committed content into the offscreen bitmap using content-only bounds.
+   * - Panning NEVER triggers a re-bake (even dragging far outside previous screen edges).
+   * - Appending a new stroke inside existing bounds draws ONLY that 1 new stroke incrementally (O(1)).
+   */
+  const ensureContentBake = useCallback(
+    (vp: Viewport) => {
+      const state = snapshot.renderState;
+      const g = gestureRef.current;
+      const bs = bakeStateRef.current;
 
-    let canvas = contentCanvasRef.current;
-    if (!canvas) {
-      canvas = document.createElement('canvas');
-      contentCanvasRef.current = canvas;
-    }
-    if (canvas.width !== bw) canvas.width = bw;
-    if (canvas.height !== bh) canvas.height = bh;
-    const bctx = canvas.getContext('2d');
-    if (!bctx) return;
-    bctx.setTransform(1, 0, 0, 1, 0, 0);
-    bctx.clearRect(0, 0, bw, bh);
-    bctx.setTransform(density, 0, 0, density, -minX * density, -minY * density);
-    for (const obj of getSortedActiveObjects(state)) {
-      if (hiddenIds.has(obj.id) || obj.id === dragTargetId || obj.id === textEditingId) continue;
-      renderObject(bctx, obj);
-    }
+      const { hiddenIds } = computeCombinedErasePreview();
+      const hiddenKey = hiddenIds.size > 0 ? Array.from(hiddenIds).sort().join(',') : '';
+      const dragTargetId = (g.kind === 'drag' || g.kind === 'resize') && g.previewObject ? g.targetId : '';
+      const textEditingId = textEditor?.mode === 'edit' ? textEditor.objectId ?? '' : '';
 
-    bs.valid = true;
-    bs.renderState = state;
-    bs.hiddenKey = hiddenKey;
-    bs.dragTargetId = dragTargetId;
-    bs.textEditingId = textEditingId;
-    bs.scale = viewport.scale;
-    bs.scaleDirty = false;
-    bs.bounds = { x: minX, y: minY, width: bw_world, height: bh_world };
-    bs.density = density;
-  };
+      const contentChanged =
+        !bs.valid ||
+        bs.renderState !== state ||
+        bs.hiddenKey !== hiddenKey ||
+        bs.dragTargetId !== dragTargetId ||
+        bs.textEditingId !== textEditingId;
 
-  // Layer 1: baked content bitmap blit + crisp dot grid
-  // O(1) per frame: dragging/panning never re-renders individual strokes!
-  const drawBaseLayer = useCallback(() => {
-    const ctx = prepareCanvasCtx(baseCanvasRef.current);
-    if (!ctx) return;
+      if (!contentChanged && !bs.scaleDirty) return;
 
-    ctx.save();
-    // Subtle architectural dot grid
-    const gridSpacing = 28 * viewport.scale;
-    if (gridSpacing >= 10) {
-      const startX = ((viewport.offsetX % gridSpacing) + gridSpacing) % gridSpacing;
-      const startY = ((viewport.offsetY % gridSpacing) + gridSpacing) % gridSpacing;
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.34)';
-      const dotR = viewport.scale > 0.7 ? 1.15 : 0.85;
-      for (let x = startX; x < size.width; x += gridSpacing) {
-        for (let y = startY; y < size.height; y += gridSpacing) {
-          ctx.beginPath();
-          ctx.arc(x, y, dotR, 0, Math.PI * 2);
-          ctx.fill();
+      const active = getSortedActiveObjects(state);
+      const visible: BoardObject[] = [];
+      for (const obj of active) {
+        if (hiddenIds.has(obj.id) || obj.id === dragTargetId || obj.id === textEditingId) continue;
+        visible.push(obj);
+      }
+
+      // Fast path: O(1) incremental append when only top-layer new objects were added inside existing bitmap bounds
+      if (
+        bs.valid &&
+        !bs.scaleDirty &&
+        bs.hiddenKey === hiddenKey &&
+        bs.dragTargetId === dragTargetId &&
+        bs.textEditingId === textEditingId &&
+        contentCanvasRef.current
+      ) {
+        let canIncremental = true;
+        let existingSeen = 0;
+        const additions: BoardObject[] = [];
+        for (const obj of visible) {
+          const bakedVer = bs.bakedVersions.get(obj.id);
+          if (bakedVer === undefined) {
+            if (obj.zIndex < bs.maxZ) {
+              canIncremental = false;
+              break;
+            }
+            const b = getObjectBounds(obj);
+            const margin = Math.max(24, (obj.strokeWidth || 4) * 3);
+            if (
+              b.x - margin < bs.bounds.x ||
+              b.y - margin < bs.bounds.y ||
+              b.x + b.width + margin > bs.bounds.x + bs.bounds.width ||
+              b.y + b.height + margin > bs.bounds.y + bs.bounds.height
+            ) {
+              canIncremental = false;
+              break;
+            }
+            additions.push(obj);
+          } else if (bakedVer !== obj.version) {
+            canIncremental = false;
+            break;
+          } else {
+            existingSeen++;
+          }
+        }
+
+        if (canIncremental && existingSeen === bs.bakedVersions.size) {
+          if (additions.length > 0) {
+            const bctx = contentCanvasRef.current.getContext('2d');
+            if (bctx) {
+              bctx.setTransform(
+                bs.density,
+                0,
+                0,
+                bs.density,
+                -bs.bounds.x * bs.density,
+                -bs.bounds.y * bs.density
+              );
+              for (const obj of additions) {
+                renderObject(bctx, obj);
+                bs.bakedVersions.set(obj.id, obj.version);
+                if (obj.zIndex > bs.maxZ) bs.maxZ = obj.zIndex;
+              }
+            }
+          }
+          bs.renderState = state;
+          return;
         }
       }
-    }
-    ctx.restore();
 
-    ensureContentBake();
+      // Full bake (content-only union bounds + generous margin so subsequent strokes hit incremental fast path)
+      if (visible.length === 0) {
+        bs.valid = false;
+        bs.renderState = state;
+        bs.hiddenKey = hiddenKey;
+        bs.dragTargetId = dragTargetId;
+        bs.textEditingId = textEditingId;
+        bs.scale = vp.scale;
+        bs.scaleDirty = false;
+        bs.bakedVersions.clear();
+        bs.maxZ = 0;
+        return;
+      }
 
-    const bs = bakeStateRef.current;
-    const bitmap = contentCanvasRef.current;
-    if (bs.valid && bitmap) {
-      const tl = worldToScreen(bs.bounds.x, bs.bounds.y, viewport);
-      const wpx = bs.bounds.width * viewport.scale;
-      const hpx = bs.bounds.height * viewport.scale;
-      ctx.save();
-      ctx.imageSmoothingEnabled = Math.abs(bs.scale - viewport.scale) > 0.0001;
-      ctx.drawImage(bitmap, tl.x, tl.y, wpx, hpx);
-      ctx.restore();
-    }
-  }, [prepareCanvasCtx, size, viewport, snapshot.renderState, textEditor, computeCombinedErasePreview]);
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const obj of visible) {
+        const b = getObjectBounds(obj);
+        const margin = Math.max(24, (obj.strokeWidth || 4) * 3);
+        if (b.x - margin < minX) minX = b.x - margin;
+        if (b.y - margin < minY) minY = b.y - margin;
+        if (b.x + b.width + margin > maxX) maxX = b.x + b.width + margin;
+        if (b.y + b.height + margin > maxY) maxY = b.y + b.height + margin;
+      }
+
+      const pad = 420;
+      minX -= pad;
+      minY -= pad;
+      maxX += pad;
+      maxY += pad;
+      const bwWorld = Math.max(1, maxX - minX);
+      const bhWorld = Math.max(1, maxY - minY);
+
+      const dpr = window.devicePixelRatio || 1;
+      const MAX_PIXELS = 12_000_000;
+      let density = vp.scale * dpr;
+      if (bwWorld * bhWorld * density * density > MAX_PIXELS) {
+        density = Math.sqrt(MAX_PIXELS / (bwWorld * bhWorld));
+      }
+      const bw = Math.max(1, Math.ceil(bwWorld * density));
+      const bh = Math.max(1, Math.ceil(bhWorld * density));
+
+      let canvas = contentCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        contentCanvasRef.current = canvas;
+      }
+      if (canvas.width !== bw) canvas.width = bw;
+      if (canvas.height !== bh) canvas.height = bh;
+      const bctx = canvas.getContext('2d');
+      if (!bctx) return;
+
+      bctx.setTransform(1, 0, 0, 1, 0, 0);
+      bctx.clearRect(0, 0, bw, bh);
+      bctx.setTransform(density, 0, 0, density, -minX * density, -minY * density);
+
+      const bakedVersions = new Map<string, number>();
+      let maxZ = 0;
+      for (const obj of visible) {
+        renderObject(bctx, obj);
+        bakedVersions.set(obj.id, obj.version);
+        if (obj.zIndex > maxZ) maxZ = obj.zIndex;
+      }
+
+      bs.valid = true;
+      bs.renderState = state;
+      bs.hiddenKey = hiddenKey;
+      bs.dragTargetId = dragTargetId;
+      bs.textEditingId = textEditingId;
+      bs.scale = vp.scale;
+      bs.scaleDirty = false;
+      bs.bounds = { x: minX, y: minY, width: bwWorld, height: bhWorld };
+      bs.density = density;
+      bs.bakedVersions = bakedVersions;
+      bs.maxZ = maxZ;
+    },
+    [snapshot.renderState, textEditor, computeCombinedErasePreview]
+  );
+
+  // Layer 1: single O(1) GPU drawImage blit of baked content bitmap + CSS dot grid sync
+  const drawBaseLayer = useCallback(
+    (vpOverride?: Viewport) => {
+      const vp = vpOverride ?? viewportRef.current;
+      syncDotGrid(vp);
+
+      const ctx = prepareCanvasCtx(baseCanvasRef.current);
+      if (!ctx) return;
+
+      ensureContentBake(vp);
+
+      const bs = bakeStateRef.current;
+      const bitmap = contentCanvasRef.current;
+      if (bs.valid && bitmap) {
+        const tl = worldToScreen(bs.bounds.x, bs.bounds.y, vp);
+        const wpx = bs.bounds.width * vp.scale;
+        const hpx = bs.bounds.height * vp.scale;
+        ctx.save();
+        ctx.imageSmoothingEnabled = Math.abs(bs.scale - vp.scale) > 0.0001;
+        ctx.drawImage(bitmap, tl.x, tl.y, wpx, hpx);
+        ctx.restore();
+      }
+    },
+    [prepareCanvasCtx, syncDotGrid, ensureContentBake]
+  );
 
   // Layer 2: Active local draft + remote live stroke drafts + flicker-free partial erase previews
-  const drawDraftLayer = useCallback(() => {
-    const ctx = prepareCanvasCtx(draftCanvasRef.current);
-    if (!ctx) return;
+  const drawDraftLayer = useCallback(
+    (vpOverride?: Viewport) => {
+      const vp = vpOverride ?? viewportRef.current;
+      const ctx = prepareCanvasCtx(draftCanvasRef.current);
+      if (!ctx) return;
 
-    ctx.save();
-    ctx.translate(viewport.offsetX, viewport.offsetY);
-    ctx.scale(viewport.scale, viewport.scale);
+      ctx.save();
+      ctx.translate(vp.offsetX, vp.offsetY);
+      ctx.scale(vp.scale, vp.scale);
 
-    // 1. Live partial-erase surviving fragments (local & remote)
-    const { previewFragments } = computeCombinedErasePreview();
-    for (const frag of previewFragments) {
-      renderObject(ctx, frag);
-    }
+      // 1. Live partial-erase surviving fragments (local & remote)
+      const { previewFragments } = computeCombinedErasePreview();
+      for (const frag of previewFragments) {
+        renderObject(ctx, frag);
+      }
 
-    // 2. Remote in-progress strokes (kept pinned during finishing handoff for zero blink)
-    for (const draft of Object.values(snapshot.remoteDrafts)) {
-      if ((draft.active || draft.finishing) && draft.points.length > 0) {
+      // 2. Remote in-progress strokes (kept pinned during finishing handoff for zero blink)
+      for (const draft of Object.values(snapshot.remoteDrafts)) {
+        if ((draft.active || draft.finishing) && draft.points.length > 0) {
+          renderBrushStroke(ctx, {
+            offsetX: 0,
+            offsetY: 0,
+            points: draft.points,
+            strokeColor: draft.strokeColor,
+            strokeWidth: draft.strokeWidth,
+            opacity: draft.opacity,
+            brush: draft.brush,
+          });
+        }
+      }
+
+      // 3. Local active stroke or shape/drag preview
+      const g = gestureRef.current;
+      if (g.kind === 'stroke' && g.rawPoints.length > 0) {
         renderBrushStroke(ctx, {
           offsetX: 0,
           offsetY: 0,
-          points: draft.points,
-          strokeColor: draft.strokeColor,
-          strokeWidth: draft.strokeWidth,
-          opacity: draft.opacity,
-          brush: draft.brush,
+          points: g.rawPoints,
+          strokeColor,
+          strokeWidth,
+          opacity,
+          brush: { preset: brushPreset, seed: g.seed },
         });
+      } else if ((g.kind === 'shape' || g.kind === 'drag' || g.kind === 'resize') && g.previewObject) {
+        renderObject(ctx, g.previewObject);
       }
-    }
 
-    // 3. Local active stroke or shape/drag preview
-    const g = gestureRef.current;
-    if (g.kind === 'stroke' && g.rawPoints.length > 0) {
-      renderBrushStroke(ctx, {
-        offsetX: 0,
-        offsetY: 0,
-        points: g.rawPoints,
-        strokeColor,
-        strokeWidth,
-        opacity,
-        brush: { preset: brushPreset, seed: g.seed },
-      });
-    } else if ((g.kind === 'shape' || g.kind === 'drag' || g.kind === 'resize') && g.previewObject) {
-      renderObject(ctx, g.previewObject);
-    }
-
-    ctx.restore();
-  }, [
-    prepareCanvasCtx,
-    viewport,
-    snapshot.remoteDrafts,
-    computeCombinedErasePreview,
-    strokeColor,
-    strokeWidth,
-    opacity,
-    brushPreset,
-  ]);
+      ctx.restore();
+    },
+    [
+      prepareCanvasCtx,
+      snapshot.remoteDrafts,
+      computeCombinedErasePreview,
+      strokeColor,
+      strokeWidth,
+      opacity,
+      brushPreset,
+    ]
+  );
 
   // Layer 3: Selection box, resize handles, remote selections, subtle remote highlights, smooth 60fps cursors
-  const drawOverlayLayer = useCallback(() => {
-    const ctx = prepareCanvasCtx(overlayCanvasRef.current);
-    if (!ctx) return;
+  const drawOverlayLayer = useCallback(
+    (vpOverride?: Viewport) => {
+      const vp = vpOverride ?? viewportRef.current;
+      const ctx = prepareCanvasCtx(overlayCanvasRef.current);
+      if (!ctx) return;
 
-    ctx.save();
+      ctx.save();
 
-    // 1. Subtle remote highlight halos (discrete shape/text edits only — never on handwriting/eraser fragments)
-    const now = Date.now();
-    for (const [objId, hl] of Object.entries(snapshot.recentRemoteHighlights)) {
-      if (hl.expiresAt <= now) continue;
-      const obj = snapshot.renderState.objects[objId];
-      if (!obj || obj.deleted) continue;
-      const b = getObjectBounds(obj);
-      const tl = worldToScreen(b.x, b.y, viewport);
-      const w = b.width * viewport.scale;
-      const h = b.height * viewport.scale;
+      // 1. Subtle remote highlight halos (discrete shape/text edits only — never on handwriting/eraser fragments)
+      const now = Date.now();
+      for (const [objId, hl] of Object.entries(snapshot.recentRemoteHighlights)) {
+        if (hl.expiresAt <= now) continue;
+        const obj = snapshot.renderState.objects[objId];
+        if (!obj || obj.deleted) continue;
+        const b = getObjectBounds(obj);
+        const tl = worldToScreen(b.x, b.y, vp);
+        const w = b.width * vp.scale;
+        const h = b.height * vp.scale;
       const remain = Math.max(0, Math.min(1, (hl.expiresAt - now) / 950));
 
       ctx.save();
@@ -536,9 +629,9 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         const obj = snapshot.renderState.objects[oid];
         if (!obj || obj.deleted) continue;
         const b = getObjectBounds(obj);
-        const tl = worldToScreen(b.x, b.y, viewport);
-        const w = b.width * viewport.scale;
-        const h = b.height * viewport.scale;
+        const tl = worldToScreen(b.x, b.y, vp);
+        const w = b.width * vp.scale;
+        const h = b.height * vp.scale;
         ctx.save();
         ctx.strokeStyle = sel.color || '#ec4899';
         ctx.lineWidth = 1.5;
@@ -569,9 +662,9 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
     if (selectedObj && !selectedObj.deleted) {
       const b = getObjectBounds(selectedObj);
-      const tl = worldToScreen(b.x, b.y, viewport);
-      const w = b.width * viewport.scale;
-      const h = b.height * viewport.scale;
+      const tl = worldToScreen(b.x, b.y, vp);
+      const w = b.width * vp.scale;
+      const h = b.height * vp.scale;
 
       ctx.save();
       ctx.strokeStyle = '#3b82f6';
@@ -581,7 +674,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       // Resize handles
       const handles = getResizeHandles(b);
       for (const pos of ['nw', 'ne', 'sw', 'se'] as HandlePosition[]) {
-        const pt = worldToScreen(handles[pos].x, handles[pos].y, viewport);
+        const pt = worldToScreen(handles[pos].x, handles[pos].y, vp);
         ctx.fillStyle = '#ffffff';
         ctx.strokeStyle = '#3b82f6';
         ctx.lineWidth = 1.8;
@@ -596,7 +689,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     // 4. Remote collaborator cursors (with smooth 60fps interpolated position + tool-aware halo)
     for (const cur of Object.values(snapshot.remoteCursors)) {
       const smoothed = smoothCursorsRef.current[cur.clientId] ?? { x: cur.x, y: cur.y };
-      const pos = worldToScreen(smoothed.x, smoothed.y, viewport);
+      const pos = worldToScreen(smoothed.x, smoothed.y, vp);
       const color = cur.color || '#6366f1';
       const activity = snapshot.remoteActivities[cur.clientId];
       const activeNow = activity && activity.expiresAt > now ? activity : null;
@@ -609,7 +702,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
       if (isErasing) {
         // Show translucent eraser ring matching the collaborator's actual eraser radius
-        const ringR = Math.max(6, (remoteErase?.radius ?? 14) * viewport.scale);
+        const ringR = Math.max(6, (remoteErase?.radius ?? 14) * vp.scale);
         ctx.fillStyle = `${color}1f`;
         ctx.strokeStyle = color;
         ctx.lineWidth = 1.5;
@@ -671,7 +764,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       ctx.lineWidth = 1.5;
       if (eraserMode === 'object') ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      ctx.arc(ec.x, ec.y, Math.max(4, eraserSize * viewport.scale), 0, Math.PI * 2);
+      ctx.arc(ec.x, ec.y, Math.max(4, eraserSize * vp.scale), 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
@@ -680,7 +773,6 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     ctx.restore();
   }, [
     prepareCanvasCtx,
-    viewport,
     selectedId,
     tool,
     eraserMode,
@@ -696,15 +788,15 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   // Decoupled per-layer effects: moving remote cursors NEVER triggers expensive base-layer redraws!
   useEffect(() => {
     drawBaseLayer();
-  }, [drawBaseLayer]);
+  }, [drawBaseLayer, viewport]);
 
   useEffect(() => {
     drawDraftLayer();
-  }, [drawDraftLayer]);
+  }, [drawDraftLayer, viewport]);
 
   useEffect(() => {
     drawOverlayLayer();
-  }, [drawOverlayLayer]);
+  }, [drawOverlayLayer, viewport]);
 
   // Smooth 60fps interpolation loop for remote collaborator cursors
   useEffect(() => {
@@ -1158,11 +1250,22 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     if (g.kind === 'none' || g.pointerId !== e.pointerId) return;
 
     if (g.kind === 'pan') {
-      onViewportChange({
+      // Zero-React-rerender 60fps pan: update viewportRef immediately and schedule a single RAF composite.
+      const nextVp: Viewport = {
         ...g.startViewport,
         offsetX: g.startViewport.offsetX + (sx - g.startScreenX),
         offsetY: g.startViewport.offsetY + (sy - g.startScreenY),
-      });
+      };
+      viewportRef.current = nextVp;
+      if (panRafRef.current === null) {
+        panRafRef.current = window.requestAnimationFrame(() => {
+          panRafRef.current = null;
+          const liveVp = viewportRef.current;
+          drawBaseLayer(liveVp);
+          drawDraftLayer(liveVp);
+          drawOverlayLayer(liveVp);
+        });
+      }
       return;
     }
 
@@ -1468,6 +1571,12 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           }
         }
       }
+    } else if (g.kind === 'pan') {
+      if (panRafRef.current !== null) {
+        window.cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+      onViewportChange({ ...viewportRef.current });
     } else if (g.kind === 'erase') {
       commitPartialErasePreview();
       if (g.eraseUndoSteps.length > 0) {
@@ -1552,6 +1661,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       onWheel={handleWheel}
       onContextMenu={(e) => e.preventDefault()}
     >
+      <div ref={dotGridRef} className="pointer-events-none absolute inset-0" />
       <canvas ref={baseCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
       <canvas ref={draftCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
       <canvas ref={overlayCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
