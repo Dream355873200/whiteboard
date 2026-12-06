@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { BoardObject, BrushPreset, ObjectPatch } from '../protocol/types';
+import type { BoardObject, BoardState, BrushPreset, ObjectPatch } from '../protocol/types';
 import type { SyncClientSnapshot, WhiteboardSyncClient } from '../network/wsClient';
 import {
   getObjectBounds,
@@ -97,6 +97,30 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   const baseCanvasRef = useRef<HTMLCanvasElement>(null);
   const draftCanvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  // Offscreen bitmap holding ALL baked committed content (world-space raster).
+  // Pan/zoom just blit this bitmap via drawImage -> O(1) frame cost regardless of stroke count.
+  const contentCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bakeStateRef = useRef<{
+    valid: boolean;
+    renderState: BoardState | null;
+    hiddenKey: string;
+    dragTargetId: string;
+    textEditingId: string;
+    scale: number;
+    scaleDirty: boolean;
+    bounds: { x: number; y: number; width: number; height: number };
+    density: number;
+  }>({
+    valid: false,
+    renderState: null,
+    hiddenKey: '',
+    dragTargetId: '',
+    textEditingId: '',
+    scale: 0,
+    scaleDirty: false,
+    bounds: { x: 0, y: 0, width: 1, height: 1 },
+    density: 1,
+  });
 
   const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [spacePressed, setSpacePressed] = useState(false);
@@ -264,8 +288,112 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     return { hiddenIds, previewFragments };
   }, [snapshot.renderState, snapshot.remoteEraseDrafts]);
 
-  // Layer 1: Base committed + optimistic replayed objects + crisp dot grid
-  // Decoupled: never redraws on remote cursor moves or remote stroke draft ticks!
+  /**
+   * Bakes every visible committed object into the offscreen content bitmap.
+   * Runs only when actual content/selection/erase-preview/zoom changes — NOT on pan,
+   * so dragging the canvas costs a single drawImage blit per frame at any stroke count.
+   */
+  const ensureContentBake = () => {
+    const state = snapshot.renderState;
+    const g = gestureRef.current;
+    const bs = bakeStateRef.current;
+
+    const { hiddenIds } = computeCombinedErasePreview();
+    const hiddenKey = hiddenIds.size > 0 ? Array.from(hiddenIds).sort().join(',') : '';
+    const dragTargetId = (g.kind === 'drag' || g.kind === 'resize') && g.previewObject ? g.targetId : '';
+    const textEditingId = textEditor?.mode === 'edit' ? textEditor.objectId ?? '' : '';
+
+    // Visible viewport rect in world coordinates
+    const vpX1 = -viewport.offsetX / viewport.scale;
+    const vpY1 = -viewport.offsetY / viewport.scale;
+    const vpX2 = (size.width - viewport.offsetX) / viewport.scale;
+    const vpY2 = (size.height - viewport.offsetY) / viewport.scale;
+
+    const contentChanged =
+      !bs.valid ||
+      bs.renderState !== state ||
+      bs.hiddenKey !== hiddenKey ||
+      bs.dragTargetId !== dragTargetId ||
+      bs.textEditingId !== textEditingId;
+    const viewportOutside =
+      bs.valid &&
+      (vpX1 < bs.bounds.x ||
+        vpY1 < bs.bounds.y ||
+        vpX2 > bs.bounds.x + bs.bounds.width ||
+        vpY2 > bs.bounds.y + bs.bounds.height);
+    const scaleChanged = Math.abs(bs.scale - viewport.scale) > 0.0001;
+
+    // Zoom only re-bakes after the debounced effect flips scaleDirty (smooth blurred zoom while wheeling)
+    if (!contentChanged && !viewportOutside && !bs.scaleDirty) return;
+    if (scaleChanged && !contentChanged && !viewportOutside && !bs.scaleDirty) return;
+
+    // 1. Union bounds: all baked content + generous padding + current viewport (so panning never exposes holes)
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const obj of getSortedActiveObjects(state)) {
+      if (hiddenIds.has(obj.id) || obj.id === dragTargetId || obj.id === textEditingId) continue;
+      const b = getObjectBounds(obj);
+      if (b.x < minX) minX = b.x;
+      if (b.y < minY) minY = b.y;
+      if (b.x + b.width > maxX) maxX = b.x + b.width;
+      if (b.y + b.height > maxY) maxY = b.y + b.height;
+    }
+    if (minX === Infinity) {
+      minX = 0;
+      minY = 0;
+      maxX = 1600;
+      maxY = 900;
+    }
+    const pad = 512;
+    minX = Math.min(minX - pad, vpX1 - 96);
+    minY = Math.min(minY - pad, vpY1 - 96);
+    maxX = Math.max(maxX + pad, vpX2 + 96);
+    maxY = Math.max(maxY + pad, vpY2 + 96);
+    const bw_world = Math.max(1, maxX - minX);
+    const bh_world = Math.max(1, maxY - minY);
+
+    // 2. Raster density: world-unit -> bitmap-pixel scale, clamped by GPU pixel budget (~48MB RGBA)
+    const dpr = window.devicePixelRatio || 1;
+    const MAX_PIXELS = 12_000_000;
+    let density = viewport.scale * dpr;
+    if (bw_world * bh_world * density * density > MAX_PIXELS) {
+      density = Math.sqrt(MAX_PIXELS / (bw_world * bh_world));
+    }
+    const bw = Math.max(1, Math.ceil(bw_world * density));
+    const bh = Math.max(1, Math.ceil(bh_world * density));
+
+    let canvas = contentCanvasRef.current;
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      contentCanvasRef.current = canvas;
+    }
+    if (canvas.width !== bw) canvas.width = bw;
+    if (canvas.height !== bh) canvas.height = bh;
+    const bctx = canvas.getContext('2d');
+    if (!bctx) return;
+    bctx.setTransform(1, 0, 0, 1, 0, 0);
+    bctx.clearRect(0, 0, bw, bh);
+    bctx.setTransform(density, 0, 0, density, -minX * density, -minY * density);
+    for (const obj of getSortedActiveObjects(state)) {
+      if (hiddenIds.has(obj.id) || obj.id === dragTargetId || obj.id === textEditingId) continue;
+      renderObject(bctx, obj);
+    }
+
+    bs.valid = true;
+    bs.renderState = state;
+    bs.hiddenKey = hiddenKey;
+    bs.dragTargetId = dragTargetId;
+    bs.textEditingId = textEditingId;
+    bs.scale = viewport.scale;
+    bs.scaleDirty = false;
+    bs.bounds = { x: minX, y: minY, width: bw_world, height: bh_world };
+    bs.density = density;
+  };
+
+  // Layer 1: baked content bitmap blit + crisp dot grid
+  // O(1) per frame: dragging/panning never re-renders individual strokes!
   const drawBaseLayer = useCallback(() => {
     const ctx = prepareCanvasCtx(baseCanvasRef.current);
     if (!ctx) return;
@@ -286,25 +414,21 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         }
       }
     }
-
-    ctx.translate(viewport.offsetX, viewport.offsetY);
-    ctx.scale(viewport.scale, viewport.scale);
-
-    const { hiddenIds } = computeCombinedErasePreview();
-    const active = getSortedActiveObjects(snapshot.renderState);
-    const g = gestureRef.current;
-    for (const obj of active) {
-      if (hiddenIds.has(obj.id)) continue;
-      if ((g.kind === 'drag' || g.kind === 'resize') && g.previewObject && g.targetId === obj.id) {
-        continue;
-      }
-      if (textEditor?.mode === 'edit' && textEditor.objectId === obj.id) {
-        continue;
-      }
-      renderObject(ctx, obj);
-    }
-
     ctx.restore();
+
+    ensureContentBake();
+
+    const bs = bakeStateRef.current;
+    const bitmap = contentCanvasRef.current;
+    if (bs.valid && bitmap) {
+      const tl = worldToScreen(bs.bounds.x, bs.bounds.y, viewport);
+      const wpx = bs.bounds.width * viewport.scale;
+      const hpx = bs.bounds.height * viewport.scale;
+      ctx.save();
+      ctx.imageSmoothingEnabled = Math.abs(bs.scale - viewport.scale) > 0.0001;
+      ctx.drawImage(bitmap, tl.x, tl.y, wpx, hpx);
+      ctx.restore();
+    }
   }, [prepareCanvasCtx, size, viewport, snapshot.renderState, textEditor, computeCombinedErasePreview]);
 
   // Layer 2: Active local draft + remote live stroke drafts + flicker-free partial erase previews
@@ -622,6 +746,28 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
   }, [snapshot.remoteCursors, drawOverlayLayer]);
+
+  // Debounced crisp re-bake after zooming stops: wheel zoom stays smooth (scaled bitmap blit),
+  // and the content bitmap is re-rasterized at the new density 130ms after the last zoom tick.
+  const zoomRebakeTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (zoomRebakeTimerRef.current !== null) {
+      window.clearTimeout(zoomRebakeTimerRef.current);
+    }
+    zoomRebakeTimerRef.current = window.setTimeout(() => {
+      zoomRebakeTimerRef.current = null;
+      if (Math.abs(bakeStateRef.current.scale - viewport.scale) > 0.0001 || bakeStateRef.current.scaleDirty) {
+        bakeStateRef.current.scaleDirty = true;
+        drawBaseLayer();
+      }
+    }, 130);
+    return () => {
+      if (zoomRebakeTimerRef.current !== null) {
+        window.clearTimeout(zoomRebakeTimerRef.current);
+        zoomRebakeTimerRef.current = null;
+      }
+    };
+  }, [viewport.scale, drawBaseLayer]);
 
   const computePressure = (e: PointerEvent | React.PointerEvent, worldX: number, worldY: number): number => {
     // True stylus pressure from Wacom / Apple Pencil / Surface Pen / Huion etc.
