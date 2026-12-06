@@ -20,6 +20,7 @@ import {
   Type,
   Undo2,
   Droplets,
+  Leaf,
 } from 'lucide-react';
 import { WhiteboardSyncClient, type FaultConfig, type SyncClientSnapshot } from './network/wsClient';
 import {
@@ -62,6 +63,7 @@ const USER_COLORS = ['#2563eb', '#059669', '#d97706', '#e11d48', '#7c3aed', '#08
 const BRUSH_PRESETS: Array<{ id: BrushPreset; label: string; icon: React.ReactNode }> = [
   { id: 'pen', label: '钢笔', icon: <PenTool className="h-3.5 w-3.5" /> },
   { id: 'pencil', label: '铅笔', icon: <Pencil className="h-3.5 w-3.5" /> },
+  { id: 'willow', label: '柳叶笔', icon: <Leaf className="h-3.5 w-3.5" /> },
   { id: 'highlighter', label: '荧光笔', icon: <Highlighter className="h-3.5 w-3.5" /> },
   { id: 'watercolor', label: '水彩', icon: <Droplets className="h-3.5 w-3.5" /> },
 ];
@@ -589,6 +591,7 @@ export default function App() {
                           setBrushPreset(b.id);
                           if (b.id === 'highlighter') setStrokeWidth(8);
                           else if (b.id === 'watercolor') setStrokeWidth(10);
+                          else if (b.id === 'willow') setStrokeWidth(6);
                           else if (b.id === 'pencil') setStrokeWidth(3);
                           else setStrokeWidth(3);
                           if (activeSelected?.type === 'stroke') {

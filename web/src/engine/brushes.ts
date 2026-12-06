@@ -31,6 +31,7 @@ export interface StrokeRenderInput {
  *  - pencil: grainy textured dabs responding to pressure & stylus tilt (side-shading)
  *  - highlighter: translucent flat-nib chisel marker with multiply blending
  *  - watercolor: soft layered wash dabs with pressure-controlled spread & opacity
+ *  - willow: willow-leaf brush — ribbon outline with graceful entry/exit taper to a sharp tip
  */
 export function renderBrushStroke(ctx: CanvasRenderingContext2D, input: StrokeRenderInput): void {
   const { points, strokeColor, strokeWidth, opacity, offsetX, offsetY } = input;
@@ -63,8 +64,77 @@ export function renderBrushStroke(ctx: CanvasRenderingContext2D, input: StrokeRe
     case 'watercolor':
       drawWatercolor(ctx, absPts, strokeColor, strokeWidth, opacity, seed);
       break;
+    case 'willow':
+      drawWillow(ctx, absPts, strokeColor, strokeWidth, opacity);
+      break;
   }
   ctx.restore();
+}
+
+/**
+ * 柳叶笔 (willow-leaf brush): builds a closed ribbon outline around the path whose width
+ * follows stylus pressure, tapers gently at entry and sweeps to a sharp leaf tip at exit.
+ * Pure geometric outline fill — fully deterministic across clients, zero randomness.
+ */
+function drawWillow(
+  ctx: CanvasRenderingContext2D,
+  pts: number[][],
+  color: string,
+  baseWidth: number,
+  opacity: number
+): void {
+  ctx.globalAlpha = opacity;
+  ctx.fillStyle = color;
+
+  const n = pts.length;
+  if (n === 1) {
+    const r = Math.max(0.5, baseWidth * 0.35);
+    ctx.beginPath();
+    ctx.arc(pts[0][0], pts[0][1], r, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  const widthAt = (i: number): number => {
+    const p = pts[i][2];
+    let w = baseWidth * (0.32 + p * 1.35);
+    // Gentle entry taper (leaf stem grows out of the pen-down point)
+    const taperIn = Math.min(3, n - 1);
+    if (i < taperIn) w *= (i + 1) / (taperIn + 1);
+    // Long graceful exit sweep to a sharp willow tip
+    const taperOut = Math.max(4, Math.min(n - 1, Math.round(baseWidth * 2.4) + 6));
+    const fromEnd = n - 1 - i;
+    if (fromEnd < taperOut) w *= Math.max(0.05, fromEnd / taperOut);
+    return Math.max(0.12, w);
+  };
+
+  // Build left/right offset outlines along the path normals
+  const left: number[][] = new Array(n);
+  const right: number[][] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const prev = pts[Math.max(0, i - 1)];
+    const next = pts[Math.min(n - 1, i + 1)];
+    let dx = next[0] - prev[0];
+    let dy = next[1] - prev[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) {
+      dx = 1;
+      dy = 0;
+    } else {
+      dx /= len;
+      dy /= len;
+    }
+    const halfW = widthAt(i) * 0.5;
+    left[i] = [pts[i][0] - dy * halfW, pts[i][1] + dx * halfW];
+    right[i] = [pts[i][0] + dy * halfW, pts[i][1] - dx * halfW];
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(left[0][0], left[0][1]);
+  for (let i = 1; i < n; i++) ctx.lineTo(left[i][0], left[i][1]);
+  for (let i = n - 1; i >= 0; i--) ctx.lineTo(right[i][0], right[i][1]);
+  ctx.closePath();
+  ctx.fill();
 }
 
 function drawVariableWidthPen(

@@ -1,6 +1,6 @@
 export type ObjectType = 'stroke' | 'rect' | 'ellipse' | 'line' | 'text';
 
-export type BrushPreset = 'pen' | 'pencil' | 'highlighter' | 'watercolor';
+export type BrushPreset = 'pen' | 'pencil' | 'highlighter' | 'watercolor' | 'willow';
 
 export interface BrushConfig {
   preset: BrushPreset;

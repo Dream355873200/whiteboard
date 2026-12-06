@@ -29,6 +29,7 @@ const (
 	BrushPencil      BrushPreset = "pencil"
 	BrushHighlighter BrushPreset = "highlighter"
 	BrushWatercolor  BrushPreset = "watercolor"
+	BrushWillow      BrushPreset = "willow"
 )
 
 // BrushConfig holds pure-data rendering attributes for a stroke.
