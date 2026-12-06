@@ -33,9 +33,19 @@ const (
 )
 
 // BrushConfig holds pure-data rendering attributes for a stroke.
+// Variant carries preset-specific options such as pencil grade ("2H","HB","2B","4B","6B")
+// or willow fill style ("solid","hollow").
 type BrushConfig struct {
-	Preset BrushPreset `json:"preset"`
-	Seed   int64       `json:"seed"`
+	Preset  BrushPreset `json:"preset"`
+	Seed    int64       `json:"seed"`
+	Variant string      `json:"variant,omitempty"`
+}
+
+// StrokeCutout represents a relative subtractive erase region carved out of a closed stroke (e.g. willow).
+type StrokeCutout struct {
+	Mode   string      `json:"mode"`             // "path" or "lasso"
+	Radius float64     `json:"radius,omitempty"` // brush radius in world units for "path" mode
+	Points [][]float64 `json:"points"`           // [dx, dy] relative to object (x, y)
 }
 
 // BoardObject represents a structured object on the collaborative canvas.
@@ -58,11 +68,33 @@ type BoardObject struct {
 	FontSize     float64      `json:"fontSize,omitempty"`
 	X2           float64      `json:"x2,omitempty"`
 	Y2           float64      `json:"y2,omitempty"`
-	Brush        *BrushConfig `json:"brush,omitempty"`
-	Points       [][]float64  `json:"points,omitempty"`
-	CreatedBy    string       `json:"createdBy,omitempty"`
-	UpdatedBy    string       `json:"updatedBy,omitempty"`
-	UpdatedAtSeq int64        `json:"updatedAtSeq,omitempty"`
+	Brush        *BrushConfig   `json:"brush,omitempty"`
+	Points       [][]float64    `json:"points,omitempty"`
+	Cutouts      []StrokeCutout `json:"cutouts,omitempty"`
+	CreatedBy    string         `json:"createdBy,omitempty"`
+	UpdatedBy    string         `json:"updatedBy,omitempty"`
+	UpdatedAtSeq int64          `json:"updatedAtSeq,omitempty"`
+}
+
+func cloneCutouts(src []StrokeCutout) []StrokeCutout {
+	if src == nil {
+		return nil
+	}
+	out := make([]StrokeCutout, len(src))
+	for i, c := range src {
+		pts := make([][]float64, len(c.Points))
+		for j, pt := range c.Points {
+			row := make([]float64, len(pt))
+			copy(row, pt)
+			pts[j] = row
+		}
+		out[i] = StrokeCutout{
+			Mode:   c.Mode,
+			Radius: c.Radius,
+			Points: pts,
+		}
+	}
+	return out
 }
 
 // Clone returns a deep copy of the BoardObject.
@@ -83,26 +115,30 @@ func (o *BoardObject) Clone() *BoardObject {
 			cp.Points[i] = p
 		}
 	}
+	if o.Cutouts != nil {
+		cp.Cutouts = cloneCutouts(o.Cutouts)
+	}
 	return &cp
 }
 
 // ObjectPatch represents partial mutable attributes for an UPDATE operation.
 type ObjectPatch struct {
-	ZIndex      *int         `json:"zIndex,omitempty"`
-	X           *float64     `json:"x,omitempty"`
-	Y           *float64     `json:"y,omitempty"`
-	Width       *float64     `json:"width,omitempty"`
-	Height      *float64     `json:"height,omitempty"`
-	StrokeColor *string      `json:"strokeColor,omitempty"`
-	FillColor   *string      `json:"fillColor,omitempty"`
-	StrokeWidth *float64     `json:"strokeWidth,omitempty"`
-	Opacity     *float64     `json:"opacity,omitempty"`
-	Text        *string      `json:"text,omitempty"`
-	FontSize    *float64     `json:"fontSize,omitempty"`
-	X2          *float64     `json:"x2,omitempty"`
-	Y2          *float64     `json:"y2,omitempty"`
-	Brush       *BrushConfig `json:"brush,omitempty"`
-	Points      [][]float64  `json:"points,omitempty"`
+	ZIndex      *int            `json:"zIndex,omitempty"`
+	X           *float64        `json:"x,omitempty"`
+	Y           *float64        `json:"y,omitempty"`
+	Width       *float64        `json:"width,omitempty"`
+	Height      *float64        `json:"height,omitempty"`
+	StrokeColor *string         `json:"strokeColor,omitempty"`
+	FillColor   *string         `json:"fillColor,omitempty"`
+	StrokeWidth *float64        `json:"strokeWidth,omitempty"`
+	Opacity     *float64        `json:"opacity,omitempty"`
+	Text        *string         `json:"text,omitempty"`
+	FontSize    *float64        `json:"fontSize,omitempty"`
+	X2          *float64        `json:"x2,omitempty"`
+	Y2          *float64        `json:"y2,omitempty"`
+	Brush       *BrushConfig    `json:"brush,omitempty"`
+	Points      [][]float64     `json:"points,omitempty"`
+	Cutouts     *[]StrokeCutout `json:"cutouts,omitempty"`
 }
 
 // OpType defines ordered persistent operations.
@@ -148,6 +184,10 @@ func (op Operation) Clone() Operation {
 				copy(row, pt)
 				p.Points[i] = row
 			}
+		}
+		if op.Patch.Cutouts != nil {
+			c := cloneCutouts(*op.Patch.Cutouts)
+			p.Cutouts = &c
 		}
 		cp.Patch = &p
 	}
@@ -561,31 +601,42 @@ func applyPatch(obj *BoardObject, patch *ObjectPatch) {
 			obj.Points[i] = row
 		}
 	}
+	if patch.Cutouts != nil {
+		obj.Cutouts = cloneCutouts(*patch.Cutouts)
+	}
+}
+
+type canonicalCutout struct {
+	Mode   string      `json:"mode"`
+	Radius float64     `json:"radius"`
+	Points [][]float64 `json:"points"`
 }
 
 // canonicalObject defines a fixed-field-order representation for cross-language SHA-256 hashing.
 type canonicalObject struct {
-	ID           string       `json:"id"`
-	Type         ObjectType   `json:"type"`
-	Version      int64        `json:"version"`
-	Deleted      bool         `json:"deleted"`
-	ZIndex       int          `json:"zIndex"`
-	X            float64      `json:"x"`
-	Y            float64      `json:"y"`
-	Width        float64      `json:"width"`
-	Height       float64      `json:"height"`
-	StrokeColor  string       `json:"strokeColor"`
-	FillColor    string       `json:"fillColor"`
-	StrokeWidth  float64      `json:"strokeWidth"`
-	Opacity      float64      `json:"opacity"`
-	Text         string       `json:"text"`
-	FontSize     float64      `json:"fontSize"`
-	X2           float64      `json:"x2"`
-	Y2           float64      `json:"y2"`
-	BrushPreset  string       `json:"brushPreset"`
-	BrushSeed    int64        `json:"brushSeed"`
-	Points       [][]float64  `json:"points"`
-	UpdatedAtSeq int64        `json:"updatedAtSeq"`
+	ID           string            `json:"id"`
+	Type         ObjectType        `json:"type"`
+	Version      int64             `json:"version"`
+	Deleted      bool              `json:"deleted"`
+	ZIndex       int               `json:"zIndex"`
+	X            float64           `json:"x"`
+	Y            float64           `json:"y"`
+	Width        float64           `json:"width"`
+	Height       float64           `json:"height"`
+	StrokeColor  string            `json:"strokeColor"`
+	FillColor    string            `json:"fillColor"`
+	StrokeWidth  float64           `json:"strokeWidth"`
+	Opacity      float64           `json:"opacity"`
+	Text         string            `json:"text"`
+	FontSize     float64           `json:"fontSize"`
+	X2           float64           `json:"x2"`
+	Y2           float64           `json:"y2"`
+	BrushPreset  string            `json:"brushPreset"`
+	BrushSeed    int64             `json:"brushSeed"`
+	BrushVariant string            `json:"brushVariant"`
+	Points       [][]float64       `json:"points"`
+	Cutouts      []canonicalCutout `json:"cutouts"`
+	UpdatedAtSeq int64             `json:"updatedAtSeq"`
 }
 
 func round4(v float64) float64 {
@@ -614,9 +665,11 @@ func CanonicalHash(state *BoardState) string {
 		o := state.Objects[id]
 		var preset string
 		var seed int64
+		var variant string
 		if o.Brush != nil {
 			preset = string(o.Brush.Preset)
 			seed = o.Brush.Seed
+			variant = o.Brush.Variant
 		}
 		pts := make([][]float64, len(o.Points))
 		for i, pt := range o.Points {
@@ -625,6 +678,22 @@ func CanonicalHash(state *BoardState) string {
 				row[j] = round4(val)
 			}
 			pts[i] = row
+		}
+		cutouts := make([]canonicalCutout, len(o.Cutouts))
+		for i, c := range o.Cutouts {
+			cpts := make([][]float64, len(c.Points))
+			for j, pt := range c.Points {
+				row := make([]float64, len(pt))
+				for k, val := range pt {
+					row[k] = round4(val)
+				}
+				cpts[j] = row
+			}
+			cutouts[i] = canonicalCutout{
+				Mode:   c.Mode,
+				Radius: round4(c.Radius),
+				Points: cpts,
+			}
 		}
 		list = append(list, canonicalObject{
 			ID:           o.ID,
@@ -646,7 +715,9 @@ func CanonicalHash(state *BoardState) string {
 			Y2:           round4(o.Y2),
 			BrushPreset:  preset,
 			BrushSeed:    seed,
+			BrushVariant: variant,
 			Points:       pts,
+			Cutouts:      cutouts,
 			UpdatedAtSeq: o.UpdatedAtSeq,
 		})
 	}

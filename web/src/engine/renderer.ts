@@ -79,6 +79,7 @@ export function renderObject(ctx: CanvasRenderingContext2D, obj: BoardObject): v
         strokeWidth: obj.strokeWidth,
         opacity: obj.opacity ?? 1,
         brush: obj.brush,
+        cutouts: obj.cutouts,
       });
       break;
     }
@@ -206,8 +207,11 @@ export function hitTestObject(obj: BoardObject, wx: number, wy: number, toleranc
     const sx = maxDx > 1 && Math.abs(obj.width - maxDx) > 0.5 ? obj.width / maxDx : 1;
     const sy = maxDy > 1 && Math.abs(obj.height - maxDy) > 0.5 ? obj.height / maxDy : 1;
 
-    // For willow lasso-fill strokes, clicking anywhere inside the filled silhouette hits the object.
-    if (obj.brush?.preset === 'willow' && obj.points.length >= 3) {
+    // For solid willow lasso-fill strokes, clicking anywhere inside the filled silhouette hits the object.
+    // For hollow willow strokes, hitting the closing edge (last -> first) also hits cleanly.
+    const isWillow = obj.brush?.preset === 'willow';
+    const isHollowWillow = isWillow && obj.brush?.variant === 'hollow';
+    if (isWillow && !isHollowWillow && obj.points.length >= 3) {
       const poly: Array<[number, number]> = obj.points.map((p) => [obj.x + p[0] * sx, obj.y + p[1] * sy]);
       if (pointInPolygon(wx, wy, poly)) return true;
     }
@@ -216,6 +220,22 @@ export function hitTestObject(obj: BoardObject, wx: number, wy: number, toleranc
     if (obj.points.length === 1) {
       const p0 = obj.points[0];
       return Math.hypot(wx - (obj.x + p0[0] * sx), wy - (obj.y + p0[1] * sy)) <= hitR;
+    }
+    if (isHollowWillow && obj.points.length >= 3) {
+      const first = obj.points[0];
+      const last = obj.points[obj.points.length - 1];
+      if (
+        pointToSegmentDist(
+          wx,
+          wy,
+          obj.x + last[0] * sx,
+          obj.y + last[1] * sy,
+          obj.x + first[0] * sx,
+          obj.y + first[1] * sy
+        ) <= hitR
+      ) {
+        return true;
+      }
     }
     for (let i = 1; i < obj.points.length; i++) {
       const a = obj.points[i - 1];

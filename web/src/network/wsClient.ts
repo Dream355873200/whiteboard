@@ -499,7 +499,7 @@ export class WhiteboardSyncClient {
             p.op.opType === 'DELETE' ||
             cursorTool === 'eraser' ||
             Boolean(activeErase) ||
-            (p.op.opType === 'UPDATE' && obj?.type === 'stroke' && Boolean(p.op.patch?.points));
+            (p.op.opType === 'UPDATE' && obj?.type === 'stroke' && Boolean(p.op.patch?.points || p.op.patch?.cutouts));
 
           if (isEraseCommit) {
             this.markRemoteActivity(p.op.clientId, 'erasing', '擦除中', 1200);

@@ -137,7 +137,7 @@ type StrokeDraftPayload struct {
 type EraseDraftPayload struct {
 	ClientID string      `json:"clientId"`
 	UserName string      `json:"userName,omitempty"`
-	Mode     string      `json:"mode"` // "partial" or "object"
+	Mode     string      `json:"mode"` // "partial", "lasso", or "object"
 	Radius   float64     `json:"radius"`
 	Points   [][]float64 `json:"points"` // [x, y] world coordinates
 	Active   bool        `json:"active"`

@@ -14,11 +14,11 @@ import {
   type Viewport,
 } from '../engine/renderer';
 import { renderBrushStroke } from '../engine/brushes';
-import { previewErasePath, type BatchErasePreview } from '../engine/eraser';
+import { previewErasePath, previewLassoErase, type BatchErasePreview } from '../engine/eraser';
 import { normalizeStrokePoints, simplifyStrokePoints } from '../engine/simplify';
 
 export type ToolType = 'select' | 'pan' | 'stroke' | 'rect' | 'ellipse' | 'line' | 'text' | 'eraser';
-export type EraserMode = 'partial' | 'object';
+export type EraserMode = 'partial' | 'lasso' | 'object';
 
 export interface StylusTelemetry {
   pointerType: string;
@@ -37,6 +37,7 @@ interface WhiteboardCanvasProps {
   eraserMode: EraserMode;
   eraserSize: number;
   brushPreset: BrushPreset;
+  brushVariant?: string;
   strokeColor: string;
   fillColor: string;
   strokeWidth: number;
@@ -66,13 +67,31 @@ export interface UndoEntry {
   steps?: BatchUndoStep[];
 }
 
-interface TextEditorState {
+export interface TextEditorState {
   mode: 'create' | 'edit';
   objectId?: string;
   worldX: number;
   worldY: number;
   text: string;
   fontSize: number;
+}
+
+function drawLassoEraseShape(ctx: CanvasRenderingContext2D, pts: number[][], scale: number, color: string): void {
+  if (pts.length < 2) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(pts[i][0], pts[i][1]);
+  }
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(244, 63, 94, 0.14)';
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5 / Math.max(0.2, scale);
+  ctx.setLineDash([5 / Math.max(0.2, scale), 4 / Math.max(0.2, scale)]);
+  ctx.stroke();
+  ctx.restore();
 }
 
 export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
@@ -82,6 +101,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   eraserMode,
   eraserSize,
   brushPreset,
+  brushVariant,
   strokeColor,
   fillColor,
   strokeWidth,
@@ -164,6 +184,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     handle: HandlePosition | null;
     lastMoveEmitAt: number;
     // Eraser fields
+    activeEraseMode: EraserMode;
     erasedIds: Set<string>;
     erasePath: number[][];
     localErasePreview: BatchErasePreview | null;
@@ -189,6 +210,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     targetOrigin: null,
     handle: null,
     lastMoveEmitAt: 0,
+    activeEraseMode: 'partial',
     erasedIds: new Set(),
     erasePath: [],
     localErasePreview: null,
@@ -289,8 +311,14 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     if (remoteDraftList.length > 0) {
       const activeObjs = getSortedActiveObjects(snapshot.renderState);
       for (const rd of remoteDraftList) {
-        if (rd.mode !== 'partial' || !rd.points || rd.points.length === 0) continue;
-        const preview = previewErasePath(activeObjs, rd.points, rd.radius);
+        if (!rd.points || rd.points.length === 0) continue;
+        let preview: BatchErasePreview | null = null;
+        if (rd.mode === 'partial') {
+          preview = previewErasePath(activeObjs, rd.points, rd.radius);
+        } else if (rd.mode === 'lasso' && rd.points.length >= 3) {
+          preview = previewLassoErase(activeObjs, rd.points);
+        }
+        if (!preview) continue;
         for (const id of preview.hiddenIds) hiddenIds.add(id);
         for (const frags of preview.byOriginalId.values()) {
           previewFragments.push(...frags);
@@ -551,7 +579,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         }
       }
 
-      // 3. Local active stroke or shape/drag preview
+      // 3. Local active stroke / willow lasso eraser silhouette / shape/drag preview
       const g = gestureRef.current;
       if (g.kind === 'stroke' && g.rawPoints.length > 0) {
         renderBrushStroke(ctx, {
@@ -561,10 +589,19 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           strokeColor,
           strokeWidth,
           opacity,
-          brush: { preset: brushPreset, seed: g.seed },
+          brush: { preset: brushPreset, seed: g.seed, variant: brushVariant },
         });
+      } else if (g.kind === 'erase' && g.activeEraseMode === 'lasso' && g.erasePath.length >= 2) {
+        drawLassoEraseShape(ctx, g.erasePath, vp.scale, '#e11d48');
       } else if ((g.kind === 'shape' || g.kind === 'drag' || g.kind === 'resize') && g.previewObject) {
         renderObject(ctx, g.previewObject);
+      }
+
+      // 4. Remote active willow lasso eraser silhouettes
+      for (const rd of Object.values(snapshot.remoteEraseDrafts)) {
+        if (rd.active && rd.mode === 'lasso' && rd.points.length >= 2) {
+          drawLassoEraseShape(ctx, rd.points, vp.scale, '#f43f5e');
+        }
       }
 
       ctx.restore();
@@ -572,11 +609,13 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     [
       prepareCanvasCtx,
       snapshot.remoteDrafts,
+      snapshot.remoteEraseDrafts,
       computeCombinedErasePreview,
       strokeColor,
       strokeWidth,
       opacity,
       brushPreset,
+      brushVariant,
     ]
   );
 
@@ -755,14 +794,15 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       ctx.restore();
     }
 
-    // 5. Eraser brush ring cursor preview
+    // 5. Eraser brush ring cursor preview (hidden in lasso mode since lasso draws its closed contour)
     const ec = eraserCursorRef.current;
-    if (ec.visible && (tool === 'eraser' || gestureRef.current.kind === 'erase')) {
+    const liveEraseMode = gestureRef.current.kind === 'erase' ? gestureRef.current.activeEraseMode : eraserMode;
+    if (ec.visible && liveEraseMode !== 'lasso' && (tool === 'eraser' || gestureRef.current.kind === 'erase')) {
       ctx.save();
-      ctx.strokeStyle = eraserMode === 'partial' ? '#0f172a' : '#e11d48';
-      ctx.fillStyle = eraserMode === 'partial' ? 'rgba(255,255,255,0.45)' : 'rgba(225,29,72,0.12)';
+      ctx.strokeStyle = liveEraseMode === 'partial' ? '#0f172a' : '#e11d48';
+      ctx.fillStyle = liveEraseMode === 'partial' ? 'rgba(255,255,255,0.45)' : 'rgba(225,29,72,0.12)';
       ctx.lineWidth = 1.5;
-      if (eraserMode === 'object') ctx.setLineDash([4, 3]);
+      if (liveEraseMode === 'object') ctx.setLineDash([4, 3]);
       ctx.beginPath();
       ctx.arc(ec.x, ec.y, Math.max(4, eraserSize * vp.scale), 0, Math.PI * 2);
       ctx.fill();
@@ -943,9 +983,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
   const updateLocalErasePreview = useCallback(
     (wx: number, wy: number, forceBroadcast = false) => {
       const g = gestureRef.current;
+      const mode = g.activeEraseMode;
       const liveState = client.engine.renderState;
 
-      if (eraserMode === 'object') {
+      if (mode === 'object') {
         const hit = hitTestTopObject(liveState, wx, wy, Math.max(10, eraserSize) / viewport.scale);
         if (hit && !g.erasedIds.has(hit.id)) {
           g.erasedIds.add(hit.id);
@@ -957,14 +998,18 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         return;
       }
 
-      // Partial eraser: compute purely in-memory 60fps preview while dragging (ZERO DB writes, ZERO flicker)
+      // Partial or Willow Lasso eraser: purely in-memory 60fps preview while dragging (ZERO DB writes, ZERO flicker)
       const last = g.erasePath[g.erasePath.length - 1];
       if (!last || Math.hypot(wx - last[0], wy - last[1]) >= 2 / viewport.scale) {
         g.erasePath.push([Math.round(wx * 10) / 10, Math.round(wy * 10) / 10]);
       }
 
       const activeObjs = getSortedActiveObjects(liveState);
-      g.localErasePreview = previewErasePath(activeObjs, g.erasePath, eraserSize);
+      if (mode === 'lasso') {
+        g.localErasePreview = previewLassoErase(activeObjs, g.erasePath);
+      } else {
+        g.localErasePreview = previewErasePath(activeObjs, g.erasePath, eraserSize);
+      }
       drawBaseLayer();
       drawDraftLayer();
 
@@ -972,19 +1017,20 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       if (forceBroadcast || now - g.lastEraseBroadcastAt >= 16) {
         g.lastEraseBroadcastAt = now;
         client.sendEraseDraft({
-          mode: 'partial',
+          mode,
           radius: eraserSize,
           points: g.erasePath,
           active: true,
         });
       }
     },
-    [client, eraserMode, eraserSize, viewport.scale, selectedId, onSelectObject, drawBaseLayer, drawDraftLayer]
+    [client, eraserSize, viewport.scale, selectedId, onSelectObject, drawBaseLayer, drawDraftLayer]
   );
 
   const commitPartialErasePreview = useCallback(() => {
     const g = gestureRef.current;
-    if (eraserMode !== 'partial' || !g.localErasePreview) return;
+    const mode = g.activeEraseMode;
+    if ((mode !== 'partial' && mode !== 'lasso') || !g.localErasePreview) return;
 
     const preview = g.localErasePreview;
     const liveState = client.engine.renderState;
@@ -1014,7 +1060,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
             steps.push({ kind: 'CREATE', objectId: frag.id });
           }
         }
-        // 2) UPDATE the original stroke IN-PLACE with fragments[0] (zero delete-then-create blink!)
+        // 2) UPDATE the original stroke IN-PLACE with fragments[0] (supports both sliced points & willow cutouts!)
         const head = fragments[0];
         const beforePatch: ObjectPatch = {
           x: orig.x,
@@ -1022,6 +1068,9 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           width: orig.width,
           height: orig.height,
           points: orig.points ? orig.points.map((pt) => [...pt]) : undefined,
+          cutouts: orig.cutouts
+            ? orig.cutouts.map((c) => ({ mode: c.mode, radius: c.radius, points: c.points.map((p) => [...p]) }))
+            : [],
         };
         const afterPatch: ObjectPatch = {
           x: head.x,
@@ -1029,6 +1078,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           width: head.width,
           height: head.height,
           points: head.points,
+          cutouts: head.cutouts,
         };
         const op = client.submitOperation({
           opType: 'UPDATE',
@@ -1045,7 +1095,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
     // Signal remote clients to keep erase preview pinned until lastOpId commits
     client.sendEraseDraft({
-      mode: 'partial',
+      mode,
       radius: eraserSize,
       points: [],
       active: false,
@@ -1055,7 +1105,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     if (steps.length > 0) {
       g.eraseUndoSteps.push(...steps);
     }
-  }, [client, eraserMode, eraserSize, selectedId, onSelectObject]);
+  }, [client, eraserSize, selectedId, onSelectObject]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (textEditor) {
@@ -1117,12 +1167,16 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
 
     if (activeTool === 'eraser') {
       g.kind = 'erase';
+      // When holding pen tail/barrel eraser while drawing with Willow brush, automatically use Willow Lasso Eraser!
+      const isStylusQuickErase = isStylusTailEraser || isStylusBarrelEraser;
+      const usingWillow = tool === 'stroke' && brushPreset === 'willow';
+      g.activeEraseMode = isStylusQuickErase && usingWillow ? 'lasso' : eraserMode;
       g.erasedIds = new Set();
       g.erasePath = [];
       g.localErasePreview = null;
       g.lastEraseBroadcastAt = 0;
       g.eraseUndoSteps = [];
-      eraserCursorRef.current = { x: sx, y: sy, visible: true };
+      eraserCursorRef.current = { x: sx, y: sy, visible: g.activeEraseMode !== 'lasso' };
       updateLocalErasePreview(world.x, world.y, true);
       drawOverlayLayer();
       return;
@@ -1173,7 +1227,11 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       g.lastPointY = world.y;
       g.lastDraftBroadcastAt = 0;
       const p = computePressure(e, world.x, world.y);
-      g.rawPoints = [[world.x, world.y, p, Math.round(e.tiltX || 0), Math.round(e.tiltY || 0)]];
+      const qx = Math.round(world.x * 10) / 10;
+      const qy = Math.round(world.y * 10) / 10;
+      g.lastPointX = qx;
+      g.lastPointY = qy;
+      g.rawPoints = [[qx, qy, p, Math.round(e.tiltX || 0), Math.round(e.tiltY || 0)]];
       g.lastDraftBroadcastAt = performance.now();
       // Immediately push initial dot so remote viewers see the stroke start with zero delay
       client.sendStrokeDraft({
@@ -1181,7 +1239,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
         strokeColor,
         strokeWidth,
         opacity,
-        brush: { preset: brushPreset, seed: g.seed },
+        brush: { preset: brushPreset, seed: g.seed, variant: brushVariant },
         points: g.rawPoints,
         active: true,
       });
@@ -1287,13 +1345,16 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
       for (const ev of samples) {
         const wpt = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top, viewport);
         const dist = Math.hypot(wpt.x - g.lastPointX, wpt.y - g.lastPointY);
-        if (dist < 0.5 / viewport.scale) continue;
+        if (dist < 1.0 / viewport.scale) continue;
         lastP = computePressure(ev, wpt.x, wpt.y);
         lastTiltX = Math.round(ev.tiltX || 0);
         lastTiltY = Math.round(ev.tiltY || 0);
-        g.rawPoints.push([wpt.x, wpt.y, lastP, lastTiltX, lastTiltY]);
-        g.lastPointX = wpt.x;
-        g.lastPointY = wpt.y;
+        // Quantize online to 0.1px so draft and committed coordinates are bit-for-bit identical (zero jump on pen-up)
+        const qx = Math.round(wpt.x * 10) / 10;
+        const qy = Math.round(wpt.y * 10) / 10;
+        g.rawPoints.push([qx, qy, lastP, lastTiltX, lastTiltY]);
+        g.lastPointX = qx;
+        g.lastPointY = qy;
         g.lastPointTime = performance.now();
       }
 
@@ -1319,7 +1380,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           strokeColor,
           strokeWidth,
           opacity,
-          brush: { preset: brushPreset, seed: g.seed },
+          brush: { preset: brushPreset, seed: g.seed, variant: brushVariant },
           points: previewPts,
           active: true,
         });
@@ -1468,9 +1529,10 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
     if (g.kind === 'stroke') {
       const rawCount = g.rawPoints.length;
       if (rawCount > 0) {
-        // Sub-pixel epsilon (0.25px) preserves exact handwriting corners & pressure tapers (WYSIWYG).
-        const simplified = simplifyStrokePoints(g.rawPoints, 0.25);
-        const normalized = normalizeStrokePoints(simplified);
+        // True WYSIWYG: do NOT reshape strokes on pen-up. Only prune redundant samples if a single
+        // stroke is extraordinarily long (> 600 points) with imperceptible 0.08px tolerance.
+        const finalPoints = rawCount > 600 ? simplifyStrokePoints(g.rawPoints, 0.08) : g.rawPoints;
+        const normalized = normalizeStrokePoints(finalPoints);
         onTelemetry({
           pointerType: e.pointerType,
           pressure: (g.rawPoints[rawCount - 1]?.[2] ?? 128) / 255,
@@ -1487,8 +1549,8 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           strokeColor,
           strokeWidth,
           opacity,
-          brush: { preset: brushPreset, seed: g.seed },
-          points: simplified,
+          brush: { preset: brushPreset, seed: g.seed, variant: brushVariant },
+          points: finalPoints,
           active: true,
         });
 
@@ -1507,7 +1569,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           fillColor: 'transparent',
           strokeWidth,
           opacity,
-          brush: { preset: brushPreset, seed: g.seed },
+          brush: { preset: brushPreset, seed: g.seed, variant: brushVariant },
           points: normalized.points,
         };
         if (client.submitOperation({ opType: 'CREATE', objectId: objId, object: obj })) {
@@ -1520,7 +1582,7 @@ export const WhiteboardCanvas: React.FC<WhiteboardCanvasProps> = ({
           strokeColor,
           strokeWidth,
           opacity,
-          brush: { preset: brushPreset, seed: g.seed },
+          brush: { preset: brushPreset, seed: g.seed, variant: brushVariant },
           points: [],
           active: false,
         });

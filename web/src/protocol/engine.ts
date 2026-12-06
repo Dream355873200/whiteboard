@@ -7,11 +7,21 @@ import type {
   Operation,
 } from './types';
 
+function cloneCutouts(cutouts?: BoardObject['cutouts']): BoardObject['cutouts'] {
+  if (!cutouts) return undefined;
+  return cutouts.map((c) => ({
+    mode: c.mode,
+    radius: c.radius,
+    points: c.points.map((pt) => [...pt]),
+  }));
+}
+
 export function cloneObject(o: BoardObject): BoardObject {
   return {
     ...o,
     brush: o.brush ? { ...o.brush } : undefined,
     points: o.points ? o.points.map((pt) => [...pt]) : undefined,
+    cutouts: cloneCutouts(o.cutouts),
   };
 }
 
@@ -34,6 +44,7 @@ export function cloneOperation(op: Operation): Operation {
           ...op.patch,
           brush: op.patch.brush ? { ...op.patch.brush } : undefined,
           points: op.patch.points ? op.patch.points.map((p) => [...p]) : undefined,
+          cutouts: cloneCutouts(op.patch.cutouts),
         }
       : undefined,
   };
@@ -59,6 +70,7 @@ export function applyPatchToObject(obj: BoardObject, patch: ObjectPatch): void {
   if (patch.y2 !== undefined) obj.y2 = patch.y2;
   if (patch.brush !== undefined) obj.brush = { ...patch.brush };
   if (patch.points !== undefined) obj.points = patch.points.map((p) => [...p]);
+  if (patch.cutouts !== undefined) obj.cutouts = cloneCutouts(patch.cutouts);
 }
 
 /**
@@ -469,7 +481,13 @@ export function serializeCanonicalState(state?: BoardState | null): string {
       y2: round4(o.y2),
       brushPreset: o.brush?.preset ?? '',
       brushSeed: o.brush?.seed ?? 0,
+      brushVariant: o.brush?.variant ?? '',
       points: (o.points ?? []).map((pt) => pt.map((val) => round4(val))),
+      cutouts: (o.cutouts ?? []).map((c) => ({
+        mode: c.mode,
+        radius: round4(c.radius),
+        points: c.points.map((pt) => pt.map((val) => round4(val))),
+      })),
       updatedAtSeq: o.updatedAtSeq ?? 0,
     };
   });

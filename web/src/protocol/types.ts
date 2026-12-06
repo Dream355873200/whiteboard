@@ -1,10 +1,20 @@
 export type ObjectType = 'stroke' | 'rect' | 'ellipse' | 'line' | 'text';
 
 export type BrushPreset = 'pen' | 'pencil' | 'highlighter' | 'watercolor' | 'willow';
+export type PencilGrade = '2H' | 'HB' | '2B' | '4B' | '6B';
+export type WillowStyle = 'solid' | 'hollow';
 
 export interface BrushConfig {
   preset: BrushPreset;
   seed: number;
+  /** Preset-specific variant: PencilGrade for 'pencil', WillowStyle for 'willow'. */
+  variant?: string;
+}
+
+export interface StrokeCutout {
+  mode: 'path' | 'lasso';
+  radius?: number;
+  points: number[][]; // [dx, dy] relative to object (x, y)
 }
 
 export interface BoardObject {
@@ -27,6 +37,7 @@ export interface BoardObject {
   y2?: number;
   brush?: BrushConfig;
   points?: number[][]; // [dx, dy, pressure(0..255), tiltX, tiltY]
+  cutouts?: StrokeCutout[];
   createdBy?: string;
   updatedBy?: string;
   updatedAtSeq?: number;
@@ -48,6 +59,7 @@ export interface ObjectPatch {
   y2?: number;
   brush?: BrushConfig;
   points?: number[][];
+  cutouts?: StrokeCutout[];
 }
 
 export type OpType = 'CREATE' | 'UPDATE' | 'DELETE' | 'RESTORE';
@@ -187,7 +199,7 @@ export interface StrokeDraftPayload {
 export interface EraseDraftPayload {
   clientId: string;
   userName?: string;
-  mode: 'partial' | 'object';
+  mode: 'partial' | 'lasso' | 'object';
   radius: number;
   points: number[][]; // [x, y] world coordinates
   active: boolean;

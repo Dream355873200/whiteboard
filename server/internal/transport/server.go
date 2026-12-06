@@ -22,10 +22,10 @@ import (
 )
 
 const (
-	writeWait      = 10 * time.Second
+	writeWait      = 15 * time.Second
 	pongWait       = 35 * time.Second
 	pingPeriod     = 15 * time.Second
-	maxMessageSize = 2 * 1024 * 1024 // 2 MB
+	maxMessageSize = 8 * 1024 * 1024 // 8 MB
 )
 
 // Server wires HTTP REST APIs, WebSocket connections, and optional static SPA hosting.
@@ -45,9 +45,10 @@ func NewServer(manager *room.Manager, staticDir ...string) *Server {
 		manager:   manager,
 		staticDir: dir,
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:  16 * 1024,
-			WriteBufferSize: 16 * 1024,
-			CheckOrigin:     func(r *http.Request) bool { return true },
+			ReadBufferSize:    32 * 1024,
+			WriteBufferSize:   32 * 1024,
+			EnableCompression: true,
+			CheckOrigin:       func(r *http.Request) bool { return true },
 		},
 		mux: http.NewServeMux(),
 	}

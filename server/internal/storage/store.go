@@ -9,8 +9,9 @@ import (
 )
 
 var (
-	ErrRoomNotFound  = errors.New("room not found")
-	ErrDuplicateOpID = errors.New("duplicate opId")
+	ErrRoomNotFound     = errors.New("room not found")
+	ErrDuplicateOpID    = errors.New("duplicate opId")
+	ErrSequenceConflict = errors.New("sequence conflict")
 )
 
 // RoomMeta describes persistent room metadata.

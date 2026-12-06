@@ -180,7 +180,12 @@ func (s *MySQLStore) AppendOperation(ctx context.Context, roomID string, op prot
 	if err != nil {
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1062 {
-			return ErrDuplicateOpID
+			// Distinguish duplicate op_id (idempotent retry) from PRIMARY (room_id, server_seq)
+			// collision caused by a previously timed-out write that committed on MySQL.
+			if strings.Contains(me.Message, "uk_room_op_id") {
+				return ErrDuplicateOpID
+			}
+			return ErrSequenceConflict
 		}
 		return fmt.Errorf("insert operation_log: %w", err)
 	}

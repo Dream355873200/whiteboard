@@ -91,6 +91,11 @@ func (m *MemoryStore) AppendOperation(ctx context.Context, roomID string, op pro
 	if _, dup := m.opIndex[roomID][op.OpID]; dup {
 		return ErrDuplicateOpID
 	}
+	for _, existing := range m.ops[roomID] {
+		if existing.ServerSeq == op.ServerSeq {
+			return ErrSequenceConflict
+		}
+	}
 	cp := op.Clone()
 	m.ops[roomID] = append(m.ops[roomID], cp)
 	m.opIndex[roomID][op.OpID] = cp

@@ -374,8 +374,10 @@ func (r *RoomActor) handleOpSubmit(sink ClientSink, reqID string, req protocol.O
 		return
 
 	case protocol.StatusCommitted:
-		// Write-ahead persistence with bounded retry: transient MySQL pressure (fsync spikes,
-		// pool exhaustion) is absorbed gracefully instead of surfacing STORAGE_ERROR to users.
+		// Write-ahead persistence with bounded retry & automatic sequence self-healing.
+		// If a previous DB write timed out on the Go side after committing on MySQL, MySQL returns
+		// ErrSequenceConflict on PRIMARY(room_id, server_seq). We recover by replaying missing
+		// committed rows from storage and re-evaluating the operation at the updated sequence.
 		var err error
 		for attempt := 0; attempt < 3; attempt++ {
 			if attempt > 0 {
@@ -386,6 +388,35 @@ func (r *RoomActor) handleOpSubmit(sink ClientSink, reqID string, req protocol.O
 			cancel()
 			if err == nil || errors.Is(err, storage.ErrDuplicateOpID) {
 				break
+			}
+			if errors.Is(err, storage.ErrSequenceConflict) {
+				log.Printf("[room %s] detected PRIMARY sequence conflict at seq=%d; self-healing from storage...", r.id, res.CommittedOp.ServerSeq)
+				if healErr := r.resyncFromStorage(); healErr != nil {
+					log.Printf("[room %s] self-heal failed: %v", r.id, healErr)
+					err = healErr
+					break
+				}
+				// Re-evaluate op against healed state (handles both already-committed opId and new nextSeq).
+				res, nextObj = r.engine.ValidateAndPreview(op)
+				if res.Status == protocol.StatusIdempotentAck {
+					sink.Send(protocol.MustMarshalEnvelope(protocol.MsgOpCommit, r.id, reqID, protocol.OpCommitPayload{
+						Op:             *res.CommittedOp,
+						AppliedVersion: res.AppliedVersion,
+						IdempotentAck:  true,
+					}))
+					return
+				}
+				if res.Status == protocol.StatusRejected {
+					sink.Send(protocol.MustMarshalEnvelope(protocol.MsgOpReject, r.id, reqID, protocol.OpRejectPayload{
+						OpID:           op.OpID,
+						ObjectID:       op.ObjectID,
+						Reason:         res.RejectReason,
+						CurrentVersion: res.CurrentVersion,
+						Message:        res.Message,
+					}))
+					return
+				}
+				continue
 			}
 			log.Printf("[room %s] persist attempt %d failed seq=%d: %v", r.id, attempt+1, res.CommittedOp.ServerSeq, err)
 		}
@@ -554,7 +585,7 @@ func (r *RoomActor) saveSnapshotSync() (int64, error) {
 	seq := r.engine.LatestSeq
 	stateCopy := r.engine.State.Clone()
 	hash := protocol.CanonicalHash(stateCopy)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := r.store.SaveSnapshot(ctx, r.id, protocol.SnapshotData{
 		SnapshotSeq: seq,
@@ -565,6 +596,27 @@ func (r *RoomActor) saveSnapshotSync() (int64, error) {
 	}
 	r.lastSnapshotSeq = seq
 	return seq, nil
+}
+
+// resyncFromStorage catches up in-memory state with any already-persisted rows above LatestSeq.
+// Prevents permanent room deadlock if a prior DB write committed after client-side timeout.
+func (r *RoomActor) resyncFromStorage() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	ops, err := r.store.ListOperationsAfter(ctx, r.id, r.engine.LatestSeq)
+	if err != nil {
+		return err
+	}
+	for _, committed := range ops {
+		if err := r.engine.ReplayCommitted(committed); err != nil {
+			return err
+		}
+		// Broadcast healed ops so online clients stay aligned with storage.
+		r.broadcast(protocol.MustMarshalEnvelope(protocol.MsgOpCommit, r.id, "", protocol.OpCommitPayload{
+			Op: committed,
+		}), "")
+	}
+	return nil
 }
 
 func (r *RoomActor) broadcast(msg []byte, excludeClientID string) {

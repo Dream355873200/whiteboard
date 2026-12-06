@@ -34,7 +34,7 @@ import { DebugDrawer } from './components/DebugDrawer';
 import { RoomModal } from './components/RoomModal';
 import { ColorPickerPopover } from './components/ColorPickerPopover';
 import { exportBoardToPNG, type Viewport } from './engine/renderer';
-import type { BrushPreset, ObjectPatch } from './protocol/types';
+import type { BrushPreset, ObjectPatch, PencilGrade, WillowStyle } from './protocol/types';
 
 const PALETTE = [
   '#0f172a',
@@ -67,6 +67,8 @@ const BRUSH_PRESETS: Array<{ id: BrushPreset; label: string; icon: React.ReactNo
   { id: 'highlighter', label: '荧光笔', icon: <Highlighter className="h-3.5 w-3.5" /> },
   { id: 'watercolor', label: '水彩', icon: <Droplets className="h-3.5 w-3.5" /> },
 ];
+
+const PENCIL_GRADES: PencilGrade[] = ['2H', 'HB', '2B', '4B', '6B'];
 
 function getInitialRoomId(): string {
   const params = new URLSearchParams(window.location.search);
@@ -105,6 +107,8 @@ export default function App() {
   const [eraserMode, setEraserMode] = useState<EraserMode>('partial');
   const [eraserSize, setEraserSize] = useState(14);
   const [brushPreset, setBrushPreset] = useState<BrushPreset>('pen');
+  const [pencilGrade, setPencilGrade] = useState<PencilGrade>('2B');
+  const [willowStyle, setWillowStyle] = useState<WillowStyle>('solid');
   const [strokeColor, setStrokeColor] = useState('#0f172a');
   const [fillColor, setFillColor] = useState('transparent');
   const [strokeWidth, setStrokeWidth] = useState(3);
@@ -447,6 +451,9 @@ export default function App() {
     tool === 'text' ||
     Boolean(activeSelected);
 
+  const activeBrushVariant =
+    brushPreset === 'pencil' ? pencilGrade : brushPreset === 'willow' ? willowStyle : undefined;
+
   return (
     <div className="relative h-screen w-screen overflow-hidden select-none">
       {/* Main 3-Layer Collaborative Canvas */}
@@ -457,6 +464,7 @@ export default function App() {
         eraserMode={eraserMode}
         eraserSize={eraserSize}
         brushPreset={brushPreset}
+        brushVariant={activeBrushVariant}
         strokeColor={strokeColor}
         fillColor={fillColor}
         strokeWidth={strokeWidth}
@@ -546,17 +554,28 @@ export default function App() {
                     : 'text-slate-600 hover:bg-slate-100'
                 }`}
               >
-                局部擦除（切分笔画）
+                局部擦除
+              </button>
+              <button
+                onClick={() => setEraserMode('lasso')}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                  eraserMode === 'lasso'
+                    ? 'bg-rose-500 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+                title="柳叶套索擦除：自动闭合起点与笔尖，圈选区域内一键挖空"
+              >
+                柳叶套索擦除
               </button>
               <button
                 onClick={() => setEraserMode('object')}
                 className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                   eraserMode === 'object'
-                    ? 'bg-rose-600 text-white'
+                    ? 'bg-rose-700 text-white'
                     : 'text-slate-600 hover:bg-slate-100'
                 }`}
               >
-                整段对象擦除
+                整段擦除
               </button>
             </div>
             <div className="h-4 w-px bg-slate-200" />
@@ -589,14 +608,20 @@ export default function App() {
                         key={b.id}
                         onClick={() => {
                           setBrushPreset(b.id);
+                          const nextVariant =
+                            b.id === 'pencil' ? pencilGrade : b.id === 'willow' ? willowStyle : undefined;
                           if (b.id === 'highlighter') setStrokeWidth(8);
                           else if (b.id === 'watercolor') setStrokeWidth(10);
-                          else if (b.id === 'willow') setStrokeWidth(6);
+                          else if (b.id === 'willow') setStrokeWidth(willowStyle === 'hollow' ? 3 : 6);
                           else if (b.id === 'pencil') setStrokeWidth(3);
                           else setStrokeWidth(3);
                           if (activeSelected?.type === 'stroke') {
                             applyStyleToSelected({
-                              brush: { preset: b.id, seed: activeSelected.brush?.seed ?? 1 },
+                              brush: {
+                                preset: b.id,
+                                seed: activeSelected.brush?.seed ?? 1,
+                                variant: nextVariant,
+                              },
                             });
                           }
                         }}
@@ -612,6 +637,88 @@ export default function App() {
                     );
                   })}
                 </div>
+
+                {/* Inline sub-options inside Pencil (2H / HB / 2B / 4B / 6B) */}
+                {(activeSelected?.brush?.preset ?? (tool === 'stroke' ? brushPreset : null)) === 'pencil' && (
+                  <>
+                    <div className="h-4 w-px bg-slate-200" />
+                    <div className="flex items-center gap-0.5 rounded-lg bg-slate-100/90 p-0.5">
+                      {PENCIL_GRADES.map((g) => {
+                        const curGrade = (activeSelected?.brush?.variant as PencilGrade) || pencilGrade;
+                        const active = curGrade === g;
+                        return (
+                          <button
+                            key={g}
+                            onClick={() => {
+                              setPencilGrade(g);
+                              if (activeSelected?.type === 'stroke') {
+                                applyStyleToSelected({
+                                  brush: {
+                                    preset: 'pencil',
+                                    seed: activeSelected.brush?.seed ?? 1,
+                                    variant: g,
+                                  },
+                                });
+                              }
+                            }}
+                            className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
+                              active
+                                ? 'bg-slate-900 text-white shadow-xs'
+                                : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                            title={`铅笔浓淡 ${g}`}
+                          >
+                            {g}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+
+                {/* Inline sub-options inside Willow (实心 / 空心) */}
+                {(activeSelected?.brush?.preset ?? (tool === 'stroke' ? brushPreset : null)) === 'willow' && (
+                  <>
+                    <div className="h-4 w-px bg-slate-200" />
+                    <div className="flex items-center gap-0.5 rounded-lg bg-slate-100/90 p-0.5">
+                      {(
+                        [
+                          { id: 'solid', label: '实心' },
+                          { id: 'hollow', label: '空心' },
+                        ] as const
+                      ).map((opt) => {
+                        const curStyle = (activeSelected?.brush?.variant as WillowStyle) || willowStyle;
+                        const active = curStyle === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            onClick={() => {
+                              setWillowStyle(opt.id);
+                              if (opt.id === 'hollow' && strokeWidth > 8) setStrokeWidth(3);
+                              if (activeSelected?.type === 'stroke') {
+                                applyStyleToSelected({
+                                  brush: {
+                                    preset: 'willow',
+                                    seed: activeSelected.brush?.seed ?? 1,
+                                    variant: opt.id,
+                                  },
+                                });
+                              }
+                            }}
+                            className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                              active
+                                ? 'bg-slate-900 text-white shadow-xs'
+                                : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+
                 <div className="h-4 w-px bg-slate-200" />
               </>
             )}
